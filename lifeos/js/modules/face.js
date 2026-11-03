@@ -8,6 +8,7 @@ const STORE = 'faces';
 const FULL_SIDE = 1080;
 const THUMB_SIDE = 320;
 const FRAME_MS = 450;
+const TIMER_CHOICES = [0, 3, 5, 10, 15, 20, 30]; // self-timer lengths in seconds; 0 = off
 const LINK_STYLE = { padding: '10px 0 10px 12px', minHeight: '44px' };
 const ANGLES = [
   { id: 'front', label: 'Front', short: 'Front', hint: 'Look straight into the lens. Neutral face, chin level, hair off the face.' },
@@ -26,7 +27,12 @@ function injectStyle() {
 .fc-controls .shutter:active{transform:scale(.94)}
 .fc-round{width:50px;height:50px;border-radius:50%;background:var(--card-2);color:var(--text);display:inline-flex;flex-direction:column;align-items:center;justify-content:center;border:1px solid var(--border);font-size:10px;font-weight:700;gap:0}
 .fc-round.on{background:var(--accent);color:var(--accent-text);border-color:transparent}
-.fc-countdown{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:110px;font-weight:800;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.7);pointer-events:none}
+.fc-countdown{position:absolute;left:0;right:0;top:4%;display:flex;justify-content:center;font-size:84px;line-height:1;font-weight:800;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.7);pointer-events:none}
+.fc-timer-pick{position:absolute;left:4px;right:4px;bottom:4px;display:flex;justify-content:center;gap:3px;padding:3px;border-radius:12px;background:rgba(0,0,0,.62)}
+.fc-timer-pick button{flex:1 1 0;min-width:0;max-width:72px;min-height:44px;border-radius:9px;color:#fff;font-size:13px;font-weight:700}
+.fc-timer-pick button.on{background:var(--accent);color:var(--accent-text)}
+.fc-controls .shutter.counting{display:flex;align-items:center;justify-content:center;border-color:var(--bad)}
+.fc-controls .shutter.counting::after{content:'';width:24px;height:24px;border-radius:6px;background:var(--bad)}
 .fc-guide{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .sheet .fc-cam{width:min(100%,calc((92vh - 300px) * .75));max-width:100%;margin:0 auto}
 .fc-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
@@ -53,6 +59,31 @@ function injectStyle() {
 }
 
 // ---------- helpers ----------
+/** Saved self-timer length in seconds (0 = off). Before v1.7.1 this was true/false for a fixed 3 s timer. */
+function savedTimer(ctx) {
+  const v = ctx.settings.get('face:timer', 0);
+  if (v === true) return 3;
+  const n = Number(v);
+  return TIMER_CHOICES.includes(n) ? n : 0;
+}
+
+/** Screen wake lock while the self-timer runs, so a phone with a short screen timeout does not lock before the shot. */
+function screenAwake() {
+  let lock = null, want = false, asking = false;
+  const take = async () => {
+    if (!want || lock || asking || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+    asking = true;
+    try {
+      const l = await navigator.wakeLock.request('screen');
+      if (want) { lock = l; l.addEventListener('release', () => { if (lock === l) lock = null; }); } else l.release().catch(() => {});
+    } catch {} finally { asking = false; }
+  };
+  return {
+    on() { want = true; take(); },
+    off() { want = false; const l = lock; lock = null; if (l) l.release().catch(() => {}); },
+  };
+}
+
 function urlPool() {
   const urls = new Map();
   return {
@@ -127,7 +158,8 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   const today = dates.today();
   let stream = null, streamReq = 0, countdownTimer = null, closed = false;
   let facing = ctx.settings.get('face:facing', 'user');
-  let timerOn = !!ctx.settings.get('face:timer', false);
+  let timerSec = savedTimer(ctx);
+  const awake = screenAwake();
   let ghostOn = ctx.settings.get('face:ghost', true) !== false;
 
   const all = await loadAll(ctx);
@@ -147,7 +179,8 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   const ghost = h('img.ghost', { alt: '' });
   const countdown = h('div.fc-countdown');
   const guideHolder = h('div', { style: { position: 'absolute', inset: '0', pointerEvents: 'none' } });
-  const camWrap = h('div.camera-wrap.fc-cam', video, ghost, guideHolder, countdown);
+  const timerPick = h('div.fc-timer-pick.hidden', { role: 'group', 'aria-label': 'Self-timer length' });
+  const camWrap = h('div.camera-wrap.fc-cam', { onclick: (e) => { if (!timerPick.contains(e.target)) showPicker(false); } }, video, ghost, guideHolder, countdown, timerPick);
   const noticeBox = h('div');
   const steps = h('div.fc-steps');
   const hint = h('div.fc-hint');
@@ -156,24 +189,52 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   const s = sheet({
     title: 'Face photos',
     full: true,
-    onClose: () => { closed = true; cancelCountdown(); stopStream(); pool.revokeAll(); if (activeCameraClose === s.close) activeCameraClose = null; },
+    onClose: () => { closed = true; document.removeEventListener('visibilitychange', onVisibility); cancelCountdown(); stopStream(); pool.revokeAll(); if (activeCameraClose === s.close) activeCameraClose = null; },
   });
   activeCameraClose = s.close;
   const body = s.body;
+  const onVisibility = () => { if (document.visibilityState === 'hidden') cancelCountdown(); }; // never shoot a paused camera
+  document.addEventListener('visibilitychange', onVisibility);
 
   const stopStream = () => { if (stream) { for (const t of stream.getTracks()) { try { t.stop(); } catch {} } stream = null; } };
-  function cancelCountdown() { if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; } countdown.textContent = ''; }
+  function cancelCountdown() {
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; shutter.classList.remove('counting'); shutter.setAttribute('aria-label', 'Take photo'); }
+    countdown.textContent = ''; awake.off();
+  }
 
-  const timerBtn = h('button.fc-round', { type: 'button', 'aria-label': '3 second timer', class: timerOn ? 'on' : '', onclick: () => { timerOn = !timerOn; ctx.settings.set('face:timer', timerOn); timerBtn.classList.toggle('on', timerOn); } }, icon('refresh', 18), h('span', '3s'));
+  const timerLabel = h('span');
+  const timerBtn = h('button.fc-round', { type: 'button', 'aria-expanded': 'false', onclick: () => showPicker(timerPick.classList.contains('hidden'), true) }, icon('timer', 18), timerLabel);
+  // built once, so the option a screen reader just activated stays in the page
+  const timerOpts = TIMER_CHOICES.map((sec) => h('button', { type: 'button', 'aria-label': sec ? `${sec} seconds` : 'Timer off', onclick: () => {
+    timerSec = sec; ctx.settings.set('face:timer', sec); paintTimer(); showPicker(false, true);
+  } }, sec ? `${sec}s` : 'Off'));
+  timerPick.append(...timerOpts);
+  function paintTimer() {
+    timerLabel.textContent = timerSec ? `${timerSec}s` : 'Off';
+    timerBtn.classList.toggle('on', timerSec > 0);
+    timerBtn.setAttribute('aria-label', `Self-timer: ${timerSec ? timerSec + ' seconds' : 'off'}`);
+    TIMER_CHOICES.forEach((sec, i) => { timerOpts[i].classList.toggle('on', sec === timerSec); timerOpts[i].setAttribute('aria-pressed', String(sec === timerSec)); });
+  }
+  /** Opens or closes the length row. moveFocus puts focus on the chosen length (open) or back on the timer button (close). */
+  function showPicker(open, moveFocus = false) {
+    if (open) cancelCountdown(); // changing the length stops a running countdown
+    timerPick.classList.toggle('hidden', !open);
+    timerBtn.setAttribute('aria-expanded', String(open));
+    if (moveFocus) (open ? timerOpts[TIMER_CHOICES.indexOf(timerSec)] || timerOpts[0] : timerBtn).focus();
+  }
+  paintTimer();
   const ghostBtn = h('button.fc-round', { type: 'button', 'aria-label': 'Ghost overlay of your last photo', class: ghostOn ? 'on' : '', onclick: () => { ghostOn = !ghostOn; ctx.settings.set('face:ghost', ghostOn); ghostBtn.classList.toggle('on', ghostOn); paintStep(); } }, icon('eye', 18), h('span', 'Ghost'));
-  const swapBtn = h('button.fc-round', { type: 'button', 'aria-label': 'Switch camera', onclick: async () => { facing = facing === 'user' ? 'environment' : 'user'; ctx.settings.set('face:facing', facing); await startStream(); } }, icon('swap', 20));
+  const swapBtn = h('button.fc-round', { type: 'button', 'aria-label': 'Switch camera', onclick: async () => { cancelCountdown(); facing = facing === 'user' ? 'environment' : 'user'; ctx.settings.set('face:facing', facing); await startStream(); } }, icon('swap', 20));
   const shutter = h('button.shutter', { type: 'button', 'aria-label': 'Take photo', onclick: () => {
+    showPicker(false);
     if (countdownTimer) { cancelCountdown(); return; }
-    if (!timerOn) return capture();
-    let n = 3; countdown.textContent = String(n);
+    if (!timerSec) return capture();
+    let n = timerSec; countdown.textContent = String(n);
+    shutter.classList.add('counting'); shutter.setAttribute('aria-label', 'Stop the self-timer');
+    awake.on();
     countdownTimer = setInterval(() => { n--; if (n <= 0) { cancelCountdown(); capture(); } else countdown.textContent = String(n); }, 1000);
   } });
-  const galleryBtn = h('button.btn.block', { type: 'button', onclick: async () => { const f = await pickFile({ accept: 'image/*' }); if (f) showPreview(f); } }, icon('upload', 20), 'Choose from gallery');
+  const galleryBtn = h('button.btn.block', { type: 'button', onclick: async () => { cancelCountdown(); const f = await pickFile({ accept: 'image/*' }); if (f) showPreview(f); } }, icon('upload', 20), 'Choose from gallery');
   const skipBtn = h('button.btn.block.ghost', { type: 'button', onclick: () => next() });
   const controls = h('div.fc-controls', timerBtn, shutter, ghostBtn, swapBtn);
   const liveStage = h('div.stack', steps, hint, noticeBox, camWrap, ghostCap, controls, galleryBtn, skipBtn);
@@ -201,11 +262,14 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   }
 
   function showFallback(msg) {
+    cancelCountdown(); showPicker(false); // the stop button is about to be hidden
     clear(noticeBox);
     noticeBox.append(h('div.notice', h('div', msg), h('button.btn.primary.block.mt', { type: 'button', onclick: async () => { const f = await pickFile({ accept: 'image/*', capture: 'user' }); if (f) showPreview(f); } }, icon('camera', 20), 'Open phone camera')));
     camWrap.classList.add('hidden'); ghostCap.classList.add('hidden'); controls.classList.add('hidden');
   }
   function showLive() {
+    cancelCountdown(); // a new angle (step tap, Skip) must not inherit the last countdown
+    liveStage.prepend(steps); // the preview borrows the step bar
     clear(body); body.append(liveStage);
     clear(noticeBox); camWrap.classList.remove('hidden'); ghostCap.classList.remove('hidden'); controls.classList.remove('hidden');
     paintStep();
@@ -243,9 +307,13 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   }
 
   function capture() {
+    // While the camera switches or restarts there is no stream, and the <video> keeps showing the stopped one, whose
+    // frames are black. Never save those.
+    if (!stream) { toast('Camera is still starting…'); return; }
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) { toast('Camera is still starting…'); return; }
-    if (video.paused) { resumeVideo(); toast('Camera was paused — try again'); return; } // never save a stale frame
+    const live = stream.getVideoTracks().some((t) => t.readyState === 'live');
+    if (video.paused || !live) { resumeVideo(); toast('Camera was paused — try again'); return; } // never save a stale frame
     const ratio = 3 / 4;
     let cw = vw, ch = vh;
     if (vw / vh > ratio) cw = Math.round(vh * ratio); else ch = Math.round(vw / ratio);
@@ -257,7 +325,7 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   }
 
   function showPreview(blob) {
-    cancelCountdown();
+    cancelCountdown(); showPicker(false);
     const a = ANGLES[idx];
     const preview = h('img.fc-preview', { alt: `${a.label} photo` });
     preview.src = pool.url(blob);

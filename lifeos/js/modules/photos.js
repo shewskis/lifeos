@@ -5,6 +5,7 @@ const STORE = 'photos';
 const FULL_SIDE = 1280;
 const THUMB_SIDE = 320;
 const FRAME_MS = 400;
+const TIMER_CHOICES = [0, 3, 5, 10, 15, 20, 30]; // self-timer lengths in seconds; 0 = off
 // 44px touch target for the Today-card header link (same pattern as weight.js / tasks.js)
 const LINK_STYLE = { padding: '10px 0 10px 12px', minHeight: '44px' };
 
@@ -17,7 +18,12 @@ function injectStyle() {
 .ph-cam-controls .shutter:active{transform:scale(.94)}
 .ph-round{width:50px;height:50px;border-radius:50%;background:var(--card-2);color:var(--text);display:inline-flex;flex-direction:column;align-items:center;justify-content:center;border:1px solid var(--border);font-size:10px;font-weight:700;gap:0}
 .ph-round.on{background:var(--accent);color:var(--accent-text);border-color:transparent}
-.ph-countdown{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:110px;font-weight:800;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.7);pointer-events:none}
+.ph-countdown{position:absolute;left:0;right:0;top:4%;display:flex;justify-content:center;font-size:84px;line-height:1;font-weight:800;color:#fff;text-shadow:0 2px 14px rgba(0,0,0,.7);pointer-events:none}
+.ph-timer-pick{position:absolute;left:4px;right:4px;bottom:4px;display:flex;justify-content:center;gap:3px;padding:3px;border-radius:12px;background:rgba(0,0,0,.62)}
+.ph-timer-pick button{flex:1 1 0;min-width:0;max-width:72px;min-height:44px;border-radius:9px;color:#fff;font-size:13px;font-weight:700}
+.ph-timer-pick button.on{background:var(--accent);color:var(--accent-text)}
+.ph-cam-controls .shutter.counting{display:flex;align-items:center;justify-content:center;border-color:var(--bad)}
+.ph-cam-controls .shutter.counting::after{content:'';width:24px;height:24px;border-radius:6px;background:var(--bad)}
 .ph-large{width:100%;aspect-ratio:3/4;object-fit:contain;background:#000;border-radius:14px;display:block}
 .ph-preview{width:100%;aspect-ratio:3/4;object-fit:cover;background:#000;border-radius:14px;display:block}
 .ph-badge{position:absolute;top:6px;right:6px;width:22px;height:22px;border-width:2px}
@@ -132,6 +138,31 @@ async function loadAll(ctx) {
 }
 
 // ---------- camera sheet ----------
+/** Saved self-timer length in seconds (0 = off). Before v1.7.1 this was true/false for a fixed 3 s timer. */
+function savedTimer(ctx) {
+  const v = ctx.settings.get('photos:timer', 0);
+  if (v === true) return 3;
+  const n = Number(v);
+  return TIMER_CHOICES.includes(n) ? n : 0;
+}
+
+/** Screen wake lock while the self-timer runs, so a phone with a short screen timeout does not lock before the shot. */
+function screenAwake() {
+  let lock = null, want = false, asking = false;
+  const take = async () => {
+    if (!want || lock || asking || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+    asking = true;
+    try {
+      const l = await navigator.wakeLock.request('screen');
+      if (want) { lock = l; l.addEventListener('release', () => { if (lock === l) lock = null; }); } else l.release().catch(() => {});
+    } catch {} finally { asking = false; }
+  };
+  return {
+    on() { want = true; take(); },
+    off() { want = false; const l = lock; lock = null; if (l) l.release().catch(() => {}); },
+  };
+}
+
 let activeCameraClose = null;
 
 async function openCamera(ctx, { initialFile = null } = {}) {
@@ -142,11 +173,16 @@ async function openCamera(ctx, { initialFile = null } = {}) {
   let streamReq = 0; // token so a stale getUserMedia result never overwrites a newer stream
   let countdownTimer = null;
   let facing = ctx.settings.get('photos:facing', 'user');
-  let timerOn = !!ctx.settings.get('photos:timer', false);
+  let timerSec = savedTimer(ctx);
+  const awake = screenAwake();
   let closed = false;
 
   const stopStream = () => { if (stream) { for (const t of stream.getTracks()) { try { t.stop(); } catch {} } stream = null; } };
-  const cancelCountdown = () => { if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; } countdown.textContent = ''; };
+  const cancelCountdown = () => {
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; shutter.classList.remove('counting'); shutter.setAttribute('aria-label', 'Take photo'); }
+    countdown.textContent = ''; awake.off();
+  };
+  const onVisibility = () => { if (document.visibilityState === 'hidden') cancelCountdown(); }; // never shoot a paused camera
 
   const latest = (await loadAll(ctx)).slice(-1)[0] || null;
 
@@ -155,28 +191,53 @@ async function openCamera(ctx, { initialFile = null } = {}) {
   const ghost = h('img.ghost', { alt: '', style: { display: latest ? '' : 'none' } });
   if (latest) ghost.src = pool.url(imgBlob(latest));
   const countdown = h('div.ph-countdown');
-  const camWrap = h('div.camera-wrap', video, ghost, countdown);
+  const timerPick = h('div.ph-timer-pick.hidden', { role: 'group', 'aria-label': 'Self-timer length' });
+  const camWrap = h('div.camera-wrap', { onclick: (e) => { if (!timerPick.contains(e.target)) showPicker(false); } }, video, ghost, countdown, timerPick);
   const noticeBox = h('div');
   const ghostCap = h('div.ph-cap', latest ? `Ghost: ${dates.label(latest.date, { year: 'auto' })} — line yourself up with it` : 'First photo — stand where you can repeat this every day');
 
   const s = sheet({
     title: 'Progress photo',
     full: true,
-    onClose: () => { closed = true; cancelCountdown(); stopStream(); pool.revokeAll(); if (activeCameraClose === s.close) activeCameraClose = null; },
+    onClose: () => { closed = true; document.removeEventListener('visibilitychange', onVisibility); cancelCountdown(); stopStream(); pool.revokeAll(); if (activeCameraClose === s.close) activeCameraClose = null; },
   });
   activeCameraClose = s.close;
   const body = s.body;
+  document.addEventListener('visibilitychange', onVisibility);
 
   // ----- stage 1: live camera -----
-  const timerBtn = h('button.ph-round', { 'aria-label': 'Timer', class: timerOn ? 'on' : '', onclick: () => { timerOn = !timerOn; ctx.settings.set('photos:timer', timerOn); timerBtn.classList.toggle('on', timerOn); } }, icon('refresh', 18), h('span', '3s'));
-  const swapBtn = h('button.ph-round', { 'aria-label': 'Switch camera', onclick: async () => { facing = facing === 'user' ? 'environment' : 'user'; ctx.settings.set('photos:facing', facing); await startStream(); } }, icon('swap', 20));
+  const timerLabel = h('span');
+  const timerBtn = h('button.ph-round', { type: 'button', 'aria-expanded': 'false', onclick: () => showPicker(timerPick.classList.contains('hidden'), true) }, icon('timer', 18), timerLabel);
+  // built once, so the option a screen reader just activated stays in the page
+  const timerOpts = TIMER_CHOICES.map((sec) => h('button', { type: 'button', 'aria-label': sec ? `${sec} seconds` : 'Timer off', onclick: () => {
+    timerSec = sec; ctx.settings.set('photos:timer', sec); paintTimer(); showPicker(false, true);
+  } }, sec ? `${sec}s` : 'Off'));
+  timerPick.append(...timerOpts);
+  function paintTimer() {
+    timerLabel.textContent = timerSec ? `${timerSec}s` : 'Off';
+    timerBtn.classList.toggle('on', timerSec > 0);
+    timerBtn.setAttribute('aria-label', `Self-timer: ${timerSec ? timerSec + ' seconds' : 'off'}`);
+    TIMER_CHOICES.forEach((sec, i) => { timerOpts[i].classList.toggle('on', sec === timerSec); timerOpts[i].setAttribute('aria-pressed', String(sec === timerSec)); });
+  }
+  /** Opens or closes the length row. moveFocus puts focus on the chosen length (open) or back on the timer button (close). */
+  function showPicker(open, moveFocus = false) {
+    if (open) cancelCountdown(); // changing the length stops a running countdown
+    timerPick.classList.toggle('hidden', !open);
+    timerBtn.setAttribute('aria-expanded', String(open));
+    if (moveFocus) (open ? timerOpts[TIMER_CHOICES.indexOf(timerSec)] || timerOpts[0] : timerBtn).focus();
+  }
+  paintTimer();
+  const swapBtn = h('button.ph-round', { 'aria-label': 'Switch camera', onclick: async () => { cancelCountdown(); facing = facing === 'user' ? 'environment' : 'user'; ctx.settings.set('photos:facing', facing); await startStream(); } }, icon('swap', 20));
   const shutter = h('button.shutter', { 'aria-label': 'Take photo', onclick: () => {
+    showPicker(false);
     if (countdownTimer) { cancelCountdown(); return; }
-    if (!timerOn) return capture();
-    let n = 3; countdown.textContent = String(n);
+    if (!timerSec) return capture();
+    let n = timerSec; countdown.textContent = String(n);
+    shutter.classList.add('counting'); shutter.setAttribute('aria-label', 'Stop the self-timer');
+    awake.on();
     countdownTimer = setInterval(() => { n--; if (n <= 0) { cancelCountdown(); capture(); } else countdown.textContent = String(n); }, 1000);
   } });
-  const galleryBtn = h('button.btn.block', { onclick: async () => { const f = await pickFile({ accept: 'image/*' }); if (f) showPreview(f, fileDate(f)); } }, icon('upload', 20), 'Choose from gallery');
+  const galleryBtn = h('button.btn.block', { onclick: async () => { cancelCountdown(); const f = await pickFile({ accept: 'image/*' }); if (f) showPreview(f, fileDate(f)); } }, icon('upload', 20), 'Choose from gallery');
   const liveStage = h('div.stack', noticeBox, camWrap, ghostCap, h('div.ph-cam-controls', timerBtn, shutter, swapBtn), galleryBtn);
 
   function fileDate(f) {
@@ -184,6 +245,7 @@ async function openCamera(ctx, { initialFile = null } = {}) {
   }
 
   function showFallback(msg) {
+    cancelCountdown(); showPicker(false); // the stop button is about to be hidden
     clear(noticeBox);
     noticeBox.append(h('div.notice', h('div', msg), h('button.btn.primary.block.mt', { onclick: async () => { const f = await pickFile({ accept: 'image/*', capture: 'user' }); if (f) showPreview(f, dates.today()); } }, icon('camera', 20), 'Open phone camera')));
     camWrap.classList.add('hidden'); ghostCap.classList.add('hidden'); shutter.parentElement?.classList.add('hidden');
@@ -220,6 +282,10 @@ async function openCamera(ctx, { initialFile = null } = {}) {
   }
 
   function capture() {
+    // While the camera switches or restarts there is no stream, and the <video> keeps showing the stopped one, whose
+    // frames are black. Never save those.
+    if (!stream) { toast('Camera is still starting…'); return; }
+    if (!stream.getVideoTracks().some((t) => t.readyState === 'live')) { startStream(); toast('Camera stopped — starting it again'); return; }
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) { toast('Camera is still starting…'); return; }
     const ratio = 3 / 4;
@@ -234,7 +300,7 @@ async function openCamera(ctx, { initialFile = null } = {}) {
 
   // ----- stage 2: preview + save -----
   function showPreview(blob, date) {
-    cancelCountdown(); stopStream();
+    cancelCountdown(); showPicker(false); stopStream();
     const preview = h('img.ph-preview', { alt: 'Captured photo' });
     preview.src = pool.url(blob);
     const f = form([
