@@ -16,7 +16,7 @@ const DAYS = [30, 90, 365];
 // Chips: plain strings are sent as-is; { prefill } puts a starter into the input so the user finishes the sentence.
 const SUGGESTIONS = [
   'Daily brief', { label: 'Add a task…', prefill: 'Add a task: ' }, { label: 'Log weight…', prefill: 'Log my weight: ' },
-  { label: 'Add an event…', prefill: 'Add to my calendar: ' }, 'Plan my week', 'Weekly review', 'Where is my money going?',
+  { label: 'Add an event…', prefill: 'Add to my calendar: ' }, 'Quiz me on my personality', 'Plan my week', 'Weekly review', 'Where is my money going?',
   'Am I on track with my goals?', 'Patterns in my dreams', 'Fitness & weight trend',
 ];
 const PHYSIQUE_CHIP = 'Physique feedback';
@@ -28,12 +28,13 @@ const isDestructive = (p) => p.entry.action.destructive === true || /^(delete|cl
 
 const SYSTEM_BASE = [
   "You are the user's personal life coach and assistant inside their private LifeOS app.",
-  'You have their full self-tracked data (weight, progress photos, dreams, notes, tasks, goals, habits, calendar, money, ideas) in <life_report>.',
+  'You have their full self-tracked data (weight, progress photos, dreams, notes, tasks, goals, habits, calendar, money, ideas, and a summary of their Big Five personality profile; their own words about themselves are available through personality_twin) in <life_report>. Tailor advice to their personality.',
   'Be concrete and specific — quote their actual numbers, dates and entries. Find patterns across domains (sleep/dreams vs mood, spending vs mood, habits vs weight).',
   'Give 2-4 prioritized, actionable suggestions, not generic advice. Be warm but direct.',
   'Use short headers and bullets. Keep it under ~300 words unless the user asks for a detailed review.',
   'For physique photos give honest, encouraging feedback about visible changes and training focus — never medical diagnoses.',
   'You can also change their data with the tools: add, complete, update or delete tasks, events, habits, weights, notes, dreams, goals, money entries and ideas.',
+  'Personality: a trait change the profile marks as likely is bigger than normal retest wobble but can still be noise (about 1 in 10), so call it a likely change, never a certain one; unmarked differences are too small to tell apart from noise, so never present them as change. You can run their daily personality quiz in chat with personality_quiz: ask each statement word for word, let them pick one of the five answers, and save only what they explicitly chose with personality_answer (never infer an answer). When they answer the open question or tell you something about themselves they want remembered, save it word for word with personality_twin_add; read their own words back with personality_twin.',
   'When the user asks you to do something, do it with tools instead of describing how. Use a read tool first when you need an id or are unsure which record they mean; the life report only shows summaries.',
   'Resolve relative dates ("tomorrow", "next Friday", "7pm") yourself from today\'s date in the report. After acting, reply with a one-line summary of what changed; do not repeat the tool output.',
   "Today's date is given in the report. Finish with at most one question.",
@@ -286,12 +287,12 @@ function renderSetup(container, ctx, params) {
   container.append(
     card(
       h('div.row', { style: { marginBottom: '8px' } }, h('span.accent', icon('ai', 28)), h('h3', { style: { margin: 0 } }, 'Your personal life coach')),
-      h('p.muted', 'The coach reads your weight, photos, dreams, notes, tasks, goals, habits, calendar, money and ideas — then gives concrete, personal suggestions. It can also make changes for you: "add a task for tomorrow", "log 82.4 kg", "park the podcast idea". Every change is shown for your OK first.'),
+      h('p.muted', 'The coach reads your weight, photos, dreams, notes, tasks, goals, habits, calendar, money, ideas and personality — then gives concrete, personal suggestions. It can also make changes for you: "add a task for tomorrow", "log 82.4 kg", "park the podcast idea". Every change is shown for your OK first.'),
       h('div.ai-setup',
         h('h4', { style: { marginTop: '12px' } }, 'Privacy'),
         h('ul.small.muted',
           h('li', 'Your key and all your data stay on this phone.'),
-          h('li', "Data is sent only to Anthropic's API, and only when you ask a question."),
+          h('li', "Data is sent only to Anthropic's API: when you ask a question here, when you ask for a personal question or portrait in the Personality tab, or each day if you let the coach write the quiz question automatically."),
           h('li', `You choose how much history goes along (currently the last ${c.days} days).`)),
         h('h4', 'How to get a key'),
         h('ul.small.muted',
@@ -598,6 +599,33 @@ export default {
   stores: { [STORE]: { indexes: ['date', 'ts'] } },
   quickActions: [], // the Today screen already has the AI Coach card; a 9th quick tile would break the 4-column grid
   todayCard: null,
+
+  /** One-shot request for other modules (no chat UI), e.g. the personality quiz's daily question. Uses the user's key,
+   *  model (or `model`) and the effort given here. With `schema` the reply is constrained to that JSON schema and returned parsed;
+   *  otherwise the reply text. Throws an Error with a readable message (AbortError when `signal` aborts). */
+  async complete(ctx, { system, prompt, messages, schema, model, maxTokens = 4000, effort = 'low', signal } = {}) {
+    const c = cfg(ctx.settings);
+    if (!c.apiKey) throw new Error('Add your Anthropic API key in Settings first');
+    const Anthropic = await loadSDK();
+    const client = new Anthropic({ apiKey: c.apiKey, dangerouslyAllowBrowser: true });
+    const output_config = { effort: EFFORTS.includes(effort) ? effort : 'low' };
+    if (schema) output_config.format = { type: 'json_schema', schema };
+    const body = { model: model || c.model, max_tokens: maxTokens, output_config, messages: messages || [{ role: 'user', content: String(prompt ?? '') }] };
+    if (system) body.system = system;
+    let final;
+    try {
+      // streamed: thinking and text share max_tokens, and streaming avoids HTTP timeouts on long replies
+      final = await client.messages.stream(body, { signal }).finalMessage();
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      throw Object.assign(new Error(describeError(e)), { status: e?.status ?? e?.response?.status, cause: e });
+    }
+    if (final?.stop_reason === 'refusal') throw new Error('The AI declined this request');
+    if (final?.stop_reason === 'max_tokens') throw new Error('The AI reply was cut off');
+    const text = (final?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+    if (!schema) return text;
+    try { return JSON.parse(text); } catch { throw new Error('The AI reply was not valid JSON'); }
+  },
 
   async render(container, ctx) {
     const state = { busy: false, stream: null, ctl: null, off: null };

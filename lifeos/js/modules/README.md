@@ -111,7 +111,7 @@ CSS classes available (css/app.css): `.card .card-title .list .list-item .li-* .
 .cal-grid .cal-dow .cal-day(.other/.today/.selected) .dots .dot  |  .habit-row .habit-days .habit-cell(.done/.today)  |  .photo-grid .photo-thumb .compare .camera-wrap(.mirror) .ghost .shutter
 .chat .msg(.user/.ai) .chat-input-bar .suggestions .typing  |  .amount(.pos/.neg) .priority-dot(.p-high/.p-med/.p-low) .streak .notice(.info) .pill-date`
 
-Icons: home body mind plan money ai plus back close check trash edit settings camera face scale moon note bulb task goal calendar habit chevron search share download upload send key info flame arrowUp arrowDown more copy refresh star filter swap eye grid.
+Icons: home body mind plan money ai plus back close check trash edit settings camera face persona scale moon note bulb task goal calendar habit chevron search share download upload send key info flame arrowUp arrowDown more copy refresh star filter swap eye grid.
 
 ## Rules
 
@@ -122,4 +122,9 @@ Icons: home body mind plan money ai plus back close check trash edit settings ca
 5. No external libraries, no build step, no frameworks. Plain ES modules only. Vanilla JS that runs in Chrome for Android.
 6. Handle the empty state gracefully with `empty()` and a clear call to action.
 7. `exportForAI` must be concise but complete: stats first (counts, averages, trends, streaks), then recent entries as compact lines. Cap long free text at ~300 chars per entry and total output at roughly 6–8k characters.
-8. Keep everything in one file per module. Export only the default object (helpers may be module-private).
+8. Keep everything in one file per module. Export only the default object (helpers may be module-private). Large static data
+   (item pools, question banks) may live in `js/data/<module id>.js`: import it from the module and add it to `SHELL` in sw.js.
+9. To call Claude outside the chat (e.g. a generated question), use the AI module's helper, only after a user action and with a
+   way to turn it off: `ctx.modules.find((m) => m.id === 'ai')?.complete(ctx, { system, prompt | messages, schema, maxTokens,
+   effort, signal })` → the reply text, or the parsed object when `schema` (JSON Schema) is given. It uses the user's key and
+   model, throws an Error with a readable message, and needs `ctx.settings.get('ai:apiKey')` to be set.

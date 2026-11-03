@@ -177,14 +177,42 @@ export class DB {
     return out;
   }
 
+  /** All or nothing: the backup is decoded first, then written in one transaction over every affected store, so a damaged
+   *  file or a full disk leaves the current data untouched. Replace empties every store, including ones the backup does
+   *  not have (made before a module existed). */
   async importAll(data, { merge = true } = {}) {
     if (!data || data.app !== 'lifeos' || !data.stores) throw new Error('Not a LifeOS backup file');
+    const incoming = {};
+    const now = Date.now();
     for (const [name, rows] of Object.entries(data.stores)) {
       if (!this.schema[name]) continue;
-      if (!merge) await this.clear(name);
-      const parsed = await Promise.all(rows.map(deserializeBlobs));
-      await this.putMany(name, parsed);
+      if (!Array.isArray(rows)) throw new Error('Damaged backup: ' + name);
+      incoming[name] = (await Promise.all(rows.map(deserializeBlobs))).map((o) => {
+        const rec = { ...o };
+        if (!rec.id) rec.id = uid();
+        if (!rec.createdAt) rec.createdAt = now;
+        rec.updatedAt = now;
+        try { indexedDB.cmp(rec.id, rec.id); } catch { throw new Error('Damaged backup: ' + name + ' has an invalid id'); }
+        return rec;
+      });
     }
+    if (!Object.keys(incoming).length) throw new Error('This backup has no LifeOS data');
+    const names = merge ? Object.keys(incoming) : Object.keys(this.schema);
+    await new Promise((res, rej) => {
+      const tx = this.db.transaction(names, 'readwrite');
+      const fail = (e) => rej((e && e.target && e.target.error) || tx.error || new Error('Import failed'));
+      tx.oncomplete = res;
+      tx.onerror = fail;
+      tx.onabort = fail;
+      try {
+        for (const name of names) {
+          const st = tx.objectStore(name);
+          if (!merge) st.clear();
+          for (const rec of incoming[name] || []) st.put(rec);
+        }
+      } catch (e) { try { tx.abort(); } catch {} rej(e); } // a synchronous throw must roll back the clears and puts already queued
+    });
+    for (const name of names) this._emit(name);
   }
 }
 

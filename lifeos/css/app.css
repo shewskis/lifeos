@@ -131,6 +131,9 @@ main#view { flex: 1; padding: 4px 16px calc(var(--nav-h) + var(--safe-b) + 96px)
 .card-title h3 { margin: 0; }
 .card-title .link { font-size: 14px; color: var(--accent); font-weight: 600; }
 .card.accent-bg { background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, var(--card)), color-mix(in srgb, var(--accent-2) 18%, var(--card))); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+/* muted text on the tinted card is too faint for small type: use the secondary text colour there */
+.card.accent-bg .muted { color: var(--text-2); }
+.card.accent-bg .chip.warn { background: var(--card-2); }
 
 .list { display: flex; flex-direction: column; }
 .list-item {
