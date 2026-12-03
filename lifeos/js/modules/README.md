@@ -80,6 +80,9 @@ Rules for actions:
 ```
 ctx.db        — DB instance (js/db.js): put(store,obj) get(store,id) delete(store,id) all(store,{index,dir,limit})
                 range(store, from, to, field='date') where(store, field, value) count(store) onChange(store, fn) → unsubscribe
+                latest(store, limit, field='date') → newest N by an index (cursor; use instead of all() for "recent" lists)
+                indexKeys(store, field='date') → distinct index values without loading records (streaks over photo stores)
+                deleteMany(store, ids) → one transaction, one change event
                 put() assigns id/createdAt/updatedAt. All methods return Promises.
 ctx.settings  — settings.get(key, default) / set(key, val)   (localStorage, sync). Global keys you may read:
                 'units' ('kg'|'lb'), 'currency' ('USD'), 'name', 'weekStart' ('mon'|'sun'). Prefix your own keys with '<id>:'.
@@ -104,7 +107,7 @@ ctx.app       — the app object; ctx.app.render() forces a full re-render (rare
 - `segmented(options, active, onChange)` → element with `.setValue(v)`.
 - `empty(text, sub, iconName)`, `card(...children)`, `listItem({title, sub, right, leading, onClick, onLongPress, done})`, `fab(onClick)`, `stat(label, value, sub)`.
 - Charts: `lineChart(points:[{x:'YYYY-MM-DD'|number, y}], {height, color, goal, yMin, yMax, showDots})`, `barList([{label, value, color}], {format})`, `columns([{label,value,color}], {height, format})`, `ring(frac, {size, color, label})`.
-- Media: `resizeImage(file, maxSide, quality)` → Blob, `pickFile({accept, capture})` → File|null, `downloadText(name, text, type)`, `copyText(text)`, `shareText(title, text)`.
+- Media: `resizeImage(file, maxSide, quality)` → Blob, `resizeImages(file, [[maxSide, q], …])` → [Blob, …] from ONE decode (use it for full + thumbnail), `freeCanvas(cv)` after a canvas's `toBlob`, `downloadBlob(name, blob)`, `pickFile({accept, capture})` → File|null, `downloadText(name, text, type)`, `copyText(text)`, `shareText(title, text)`.
 
 CSS classes available (css/app.css): `.card .card-title .list .list-item .li-* .chip(.accent/.good/.bad/.warn) .chips .checkbox(.checked) .btn(.primary/.danger/.ghost/.block/.sm)
 .segmented .stats .stat .big-number .section-title .divider .progress .search-bar .date-nav .row(.between/.wrap) .grow .stack .grid-2 .grid-3 .muted .small
@@ -117,6 +120,8 @@ Icons: home body mind plan money ai plus back close check trash edit settings ca
 
 1. **Mobile first, big touch targets, zero clutter.** The primary action is a `fab()` or a big primary button. Adding an entry must take ≤ 3 taps. Edit by tapping a row (opens `formSheet` with `onDelete`).
 2. Re-render your list when your store changes: `const off = ctx.db.onChange('weights', draw); return off;` (return the unsubscribe from `render`).
+   Merge bursts of changes into one redraw (requestAnimationFrame), let only the newest async draw paint (a sequence
+   counter), and never draw after cleanup ran. Never load a whole photo store on the Today card: use `indexKeys`/`where`.
 3. Dates are local `'YYYY-MM-DD'` strings in a `date` field. Default new entries to `dates.today()`.
 4. Never `alert()`/`window.confirm()`/`window.prompt()`. Use the ui kit.
 5. No external libraries, no build step, no frameworks. Plain ES modules only. Vanilla JS that runs in Chrome for Android.

@@ -40,7 +40,8 @@ export const dates = {
   key(d = new Date()) { return `${d.getFullYear()}-${dates.pad(d.getMonth() + 1)}-${dates.pad(d.getDate())}`; },
   today() { return dates.key(new Date()); },
   /** Parse 'YYYY-MM-DD' to a local Date at midnight. */
-  parse(key) { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); },
+  // Tolerates a missing/odd value (old or imported records): an Invalid Date instead of a TypeError that kills the render.
+  parse(key) { const [y, m, d] = String(key ?? '').split('-').map(Number); return new Date(y, (m || 1) - 1, d || 1); },
   addDays(key, n) { const d = dates.parse(key); d.setDate(d.getDate() + n); return dates.key(d); },
   daysBetween(a, b) { return Math.round((dates.parse(b) - dates.parse(a)) / 86400000); },
   /** Human label: Today / Yesterday / Tomorrow / 'Mon 12 Mar' / 'Mon 12 Mar 2025' */
@@ -187,7 +188,17 @@ export function sheet(opts = {}) {
   if (opts.actions?.length) {
     const bar = h('div.sheet-actions');
     for (const a of opts.actions) {
-      bar.append(h('button.btn', { class: (a.primary ? 'primary' : '') + (a.danger ? ' danger' : ''), onclick: async () => { const r = await a.onClick?.({ close }); if (r !== false && a.closes !== false) close(); } }, a.label));
+      // One run at a time: a double tap on Save used to store the record twice. A failing handler shows a toast
+      // instead of leaving an unhandled rejection and a sheet that looks frozen.
+      let running = false;
+      const btn = h('button.btn', { class: (a.primary ? 'primary' : '') + (a.danger ? ' danger' : ''), onclick: async () => {
+        if (running) return;
+        running = true; btn.disabled = true;
+        try { const r = await a.onClick?.({ close }); if (r !== false && a.closes !== false) close(); }
+        catch (e) { console.error(e); toast('Something went wrong: ' + (e?.message || e)); }
+        finally { running = false; btn.disabled = false; }
+      } }, a.label);
+      bar.append(btn);
     }
     el.append(bar);
   }
@@ -365,7 +376,7 @@ export function listItem({ title, sub, right, leading, onClick, onLongPress, don
 }
 
 export function longPress(el, fn, ms = 500) {
-  let t; const start = (e) => { t = setTimeout(() => { fn(e); if (navigator.vibrate) navigator.vibrate(10); }, ms); }; const stop = () => clearTimeout(t);
+  let t; const start = (e) => { clearTimeout(t); t = setTimeout(() => { if (!el.isConnected) return; fn(e); if (navigator.vibrate) navigator.vibrate(10); }, ms); }; const stop = () => clearTimeout(t);
   el.addEventListener('touchstart', start, { passive: true }); el.addEventListener('touchend', stop); el.addEventListener('touchmove', stop); el.addEventListener('touchcancel', stop);
   el.addEventListener('mousedown', start); el.addEventListener('mouseup', stop); el.addEventListener('mouseleave', stop);
   el.addEventListener('contextmenu', (e) => { e.preventDefault(); });
@@ -386,6 +397,9 @@ export function stat(label, value, sub) {
 export function lineChart(points, opts = {}) {
   const W = 320, H = opts.height || 160, padL = 36, padR = 10, padT = 10, padB = 24;
   const wrap = h('div.chart');
+  // a NaN anywhere (bad date, empty number) would turn the whole SVG path into garbage
+  points = (points || []).filter((p) => p && Number.isFinite(p.y) && (typeof p.x === 'number' ? Number.isFinite(p.x) : !isNaN(dates.parse(p.x))));
+  if (opts.goal != null && !Number.isFinite(opts.goal)) opts = { ...opts, goal: null };
   if (!points || points.length === 0) { wrap.append(h('div.chart-empty', 'No data yet')); return wrap; }
   const xs = points.map((p, i) => typeof p.x === 'number' ? p.x : dates.parse(p.x).getTime());
   const ys = points.map((p) => p.y);
@@ -460,22 +474,47 @@ export function ring(frac, { size = 56, stroke = 6, color = 'var(--accent)', lab
 
 // ---------- Images ----------
 /** Resize an image File/Blob to maxSide px, return JPEG Blob. */
-export function resizeImage(file, maxSide = 1280, quality = 0.85) {
+export async function resizeImage(file, maxSide = 1280, quality = 0.85) {
+  return (await resizeImages(file, [[maxSide, quality]]))[0];
+}
+
+/** Several JPEG sizes from ONE decode of the source, largest first: specs [[maxSide, quality], …] → [Blob, …].
+ *  Each smaller size is drawn from the previous canvas, not the source. Decoding a 12–50 MP gallery photo twice in
+ *  parallel (full + thumbnail) took hundreds of MB and was a common crash on save. Canvases are shrunk to 0×0 when
+ *  done: Android frees their GPU memory only on GC otherwise. */
+export function resizeImages(file, specs) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-      const w = Math.round(img.width * scale), hgt = Math.round(img.height * scale);
-      const cv = document.createElement('canvas'); cv.width = w; cv.height = hgt;
-      cv.getContext('2d').drawImage(img, 0, 0, w, hgt);
+    img.decoding = 'async';
+    img.onload = async () => {
       URL.revokeObjectURL(url);
-      cv.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not encode image'))), 'image/jpeg', quality);
+      const canvases = [];
+      try {
+        const sorted = specs.map((s, i) => ({ side: s[0], q: s[1] ?? 0.85, i })).sort((a, b) => b.side - a.side);
+        const out = [];
+        let src = img, srcW = img.naturalWidth || img.width, srcH = img.naturalHeight || img.height;
+        if (!srcW || !srcH) throw new Error('Could not load image');
+        for (const s of sorted) {
+          const scale = Math.min(1, s.side / Math.max(srcW, srcH));
+          const w = Math.max(1, Math.round(srcW * scale)), hgt = Math.max(1, Math.round(srcH * scale));
+          const cv = document.createElement('canvas'); cv.width = w; cv.height = hgt; canvases.push(cv);
+          const g = cv.getContext('2d'); g.imageSmoothingQuality = 'high';
+          g.drawImage(src, 0, 0, w, hgt);
+          out[s.i] = await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('Could not encode image'))), 'image/jpeg', s.q));
+          src = cv; srcW = w; srcH = hgt;
+        }
+        resolve(out);
+      } catch (e) { reject(e); }
+      finally { for (const cv of canvases) { cv.width = 0; cv.height = 0; } img.removeAttribute('src'); }
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not load image')); };
     img.src = url;
   });
 }
+
+/** Release a canvas's pixel memory right away (Android otherwise keeps it until a GC). */
+export function freeCanvas(cv) { if (cv) { cv.width = 0; cv.height = 0; } }
 
 /** Opens the device file picker/camera; resolves with File or null. accept e.g. 'image/*', capture 'user'|'environment' */
 export function pickFile({ accept = '*/*', capture } = {}) {
@@ -500,9 +539,12 @@ export function pickFile({ accept = '*/*', capture } = {}) {
 }
 
 export function downloadText(filename, text, type = 'text/plain') {
-  const blob = new Blob([text], { type });
+  downloadBlob(filename, new Blob([text], { type }));
+}
+export function downloadBlob(filename, blob) {
   const a = h('a', { href: URL.createObjectURL(blob), download: filename });
-  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  // 60 s, not 1 s: a large backup can take longer than a second to start downloading, and revoking early breaks it
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
 }
 
 export async function copyText(text) {
@@ -515,5 +557,5 @@ export async function shareText(title, text) {
   return copyText(text);
 }
 
-export const ui = { h, clear, dates, fmt, icon, toast, sheet, closeTopSheet, confirm, prompt, form, formSheet, segmented, empty, card, listItem, longPress, fab, stat, lineChart, barList, columns, ring, resizeImage, pickFile, downloadText, copyText, shareText };
+export const ui = { h, clear, dates, fmt, icon, toast, sheet, closeTopSheet, confirm, prompt, form, formSheet, segmented, empty, card, listItem, longPress, fab, stat, lineChart, barList, columns, ring, resizeImage, resizeImages, freeCanvas, pickFile, downloadText, downloadBlob, copyText, shareText };
 export default ui;

@@ -1,5 +1,5 @@
 // photos.js — daily progress photos: in-app camera with ghost overlay, gallery, compare, timelapse.
-import { h, clear, dates, fmt, icon, toast, sheet, confirm, formSheet, form, segmented, empty, card, fab, resizeImage, pickFile } from '../ui.js';
+import { h, clear, dates, fmt, icon, toast, sheet, confirm, formSheet, form, segmented, empty, card, fab, resizeImages, freeCanvas, pickFile } from '../ui.js';
 
 const STORE = 'photos';
 const FULL_SIDE = 1280;
@@ -8,6 +8,7 @@ const FRAME_MS = 400;
 const TIMER_CHOICES = [0, 3, 5, 10, 15, 20, 30]; // self-timer lengths in seconds; 0 = off
 // 44px touch target for the Today-card header link (same pattern as weight.js / tasks.js)
 const LINK_STYLE = { padding: '10px 0 10px 12px', minHeight: '44px' };
+const GALLERY_PAGE = 60; // tiles drawn at first; "Show more" adds the next page (a full DOM of every photo lagged)
 
 // ---------- small helpers ----------
 function injectStyle() {
@@ -55,8 +56,8 @@ function imgBlob(p) { return p?.blob instanceof Blob ? p.blob : p?.thumb instanc
 function thumbBlob(p) { return p?.thumb instanceof Blob ? p.thumb : p?.blob instanceof Blob ? p.blob : null; }
 function shortDate(key) { try { return dates.parse(key).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }); } catch { return key || ''; } }
 
-function streakDays(rows) {
-  const set = new Set(rows.map((p) => p.date).filter(Boolean));
+function streakDays(rows) { return streakFromDates(new Set(rows.map((p) => p.date).filter(Boolean))); }
+function streakFromDates(set) {
   let d = dates.today();
   if (!set.has(d)) d = dates.addDays(d, -1);
   let n = 0;
@@ -111,7 +112,8 @@ async function weightMap(ctx) {
 }
 
 async function savePhoto(ctx, sourceBlob, { date, time, note }) {
-  const [blob, thumb] = await Promise.all([resizeImage(sourceBlob, FULL_SIDE, 0.86), resizeImage(sourceBlob, THUMB_SIDE, 0.8)]);
+  // one decode for both sizes (two parallel decodes of a big gallery photo ran phones out of memory)
+  const [blob, thumb] = await resizeImages(sourceBlob, [[FULL_SIDE, 0.86], [THUMB_SIDE, 0.8]]);
   let d = date || dates.today();
   if (d > dates.today()) d = dates.today(); // never save a photo dated in the future
   const rec = { date: d, time: time || nowTime(), blob, thumb, note: (note || '').trim(), weightKg: await weightForDate(ctx, d) };
@@ -182,9 +184,17 @@ async function openCamera(ctx, { initialFile = null } = {}) {
     if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; shutter.classList.remove('counting'); shutter.setAttribute('aria-label', 'Take photo'); }
     countdown.textContent = ''; awake.off();
   };
-  const onVisibility = () => { if (document.visibilityState === 'hidden') cancelCountdown(); }; // never shoot a paused camera
+  // Leaving the app with the camera open: stop the countdown (never shoot a paused camera) and release the camera
+  // itself, which otherwise keeps running in the background (battery, heat, and Android killing the tab). It restarts
+  // when the app is visible again, if the live view is still showing.
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') { cancelCountdown(); streamReq++; stopStream(); video.srcObject = null; }
+    else if (!closed && liveStage.isConnected && !stream) startStream();
+  };
 
-  const latest = (await loadAll(ctx)).slice(-1)[0] || null;
+  // only the newest photo is needed for the ghost: read a few by date instead of the whole library
+  let latest = null;
+  try { latest = sortAsc((await ctx.db.latest(STORE, 5)).filter((p) => imgBlob(p))).slice(-1)[0] || null; } catch (e) { console.warn(e); }
 
   const video = h('video', { autoplay: true, muted: true, playsinline: true });
   video.setAttribute('playsinline', ''); video.setAttribute('webkit-playsinline', '');
@@ -295,7 +305,7 @@ async function openCamera(ctx, { initialFile = null } = {}) {
     const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
     cv.getContext('2d').drawImage(video, sx, sy, cw, ch, 0, 0, cw, ch);
     if (navigator.vibrate) navigator.vibrate(15);
-    cv.toBlob((b) => { if (b) showPreview(b, dates.today()); else toast('Capture failed — try again'); }, 'image/jpeg', 0.92);
+    cv.toBlob((b) => { freeCanvas(cv); if (closed) return; if (b) showPreview(b, dates.today()); else toast('Capture failed — try again'); }, 'image/jpeg', 0.92);
   }
 
   // ----- stage 2: preview + save -----
@@ -419,6 +429,9 @@ export default {
     let playTimer = null;
     let cmpA = null, cmpB = null; // photo ids for compare; null = "first" / "latest" (keeps tracking new photos)
     let tlIndex = -1;
+    let shown = GALLERY_PAGE;
+    let sameDay = new Map(); // date -> number of photos that day (for compare labels)
+    let disposed = false, loadSeq = 0, loadQueued = false;
     const stopPlay = () => { if (playTimer) { clearInterval(playTimer); playTimer = null; } };
 
     const header = h('div');
@@ -454,7 +467,8 @@ export default {
     const drawGallery = () => {
       const todayHas = photos.some((p) => p.date === dates.today());
       if (!todayHas) content.append(h('button.btn.primary.block.mb', { onclick: () => openCamera(ctx) }, icon('camera', 20), 'Take today\'s photo'));
-      const desc = [...photos].reverse();
+      const all = [...photos].reverse();
+      const desc = all.slice(0, shown);
       const groups = new Map();
       for (const p of desc) { const k = (p.date || '').slice(0, 7); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(p); }
       for (const [month, list] of groups) {
@@ -471,15 +485,16 @@ export default {
         }
         content.append(grid);
       }
+      if (all.length > desc.length) content.append(h('button.btn.block.ghost.mt', { onclick: () => { shown += GALLERY_PAGE; drawView(); } }, `Show older photos (${all.length - desc.length} more)`));
     };
 
     const optionLabel = (p) => {
-      const sameDay = photos.filter((x) => x.date === p.date).length > 1;
+      const many = (sameDay.get(p.date) || 0) > 1;
       const w = weightLabel(p.weightKg, ctx);
       // compact: "12 Mar" (+ year only when it differs from this year) so the distinguishing part fits a half-width select
       let d = shortDate(p.date);
       if ((p.date || '').slice(0, 4) !== dates.today().slice(0, 4)) d += ` ${(p.date || '').slice(0, 4)}`;
-      return d + (sameDay && p.time ? ` ${p.time}` : '') + (w ? ` · ${w}` : '');
+      return d + (many && p.time ? ` ${p.time}` : '') + (w ? ` · ${w}` : '');
     };
 
     const drawCompare = () => {
@@ -534,24 +549,32 @@ export default {
       } });
       const setPlayLabel = () => { clear(playBtn); playBtn.append(icon(playTimer ? 'close' : 'chevron', 20), playTimer ? 'Pause' : 'Play'); };
       setPlayLabel();
-      // warm the URLs so playback does not stutter on first pass
-      for (const p of photos) pool.url(imgBlob(p));
       show(tlIndex);
       content.append(h('div.stack', img, label, slider, playBtn, h('div.ph-cap', `${photos.length} frames · ${FRAME_MS} ms each`)));
     };
 
+    // Only the newest load may draw, and nothing draws after cleanup (a late draw would refill the revoked URL pool
+    // on a detached screen and leak every image URL until the app closes).
     const load = async () => {
-      try { photos = await loadAll(ctx); } catch (e) { console.error(e); photos = []; }
+      const my = ++loadSeq;
+      let rows;
+      try { rows = await loadAll(ctx); } catch (e) { console.error(e); rows = []; }
+      if (disposed || my !== loadSeq) return;
+      photos = rows;
+      sameDay = new Map();
+      for (const p of photos) sameDay.set(p.date, (sameDay.get(p.date) || 0) + 1);
       stopPlay();
       drawHeader();
       drawView();
     };
+    const scheduleLoad = () => { if (loadQueued || disposed) return; loadQueued = true; requestAnimationFrame(() => { loadQueued = false; load(); }); };
     await load();
-    const off = ctx.db.onChange(STORE, load);
-    const offWeights = ctx.db.onChange('weights', load); // weight chips are joined at read time, so re-draw on weigh-ins too
+    const off = ctx.db.onChange(STORE, scheduleLoad);
+    const offWeights = ctx.db.onChange('weights', scheduleLoad); // weight chips are joined at read time, so re-draw on weigh-ins too
     if (ctx.params?.add === '1') openCamera(ctx);
 
     return () => {
+      disposed = true;
       off(); offWeights(); stopPlay(); pool.revokeAll();
       if (activeCameraClose) { try { activeCameraClose(); } catch {} activeCameraClose = null; }
     };
@@ -561,19 +584,23 @@ export default {
 
   async todayCard(ctx) {
     injectStyle();
-    const photos = await loadAll(ctx);
+    // Dates come from the index keys and only today's records are read, so the Today screen never loads the whole
+    // photo library (it used to, on every visit and after every save).
     const today = dates.today();
-    const todays = photos.filter((p) => p.date === today);
-    const days = distinctDays(photos);
-    const streak = streakDays(photos);
+    const [dayKeys, todayRows] = await Promise.all([ctx.db.indexKeys(STORE, 'date'), ctx.db.where(STORE, 'date', today)]);
+    const dateSet = new Set(dayKeys.filter((k) => typeof k === 'string'));
+    const todays = sortAsc(todayRows.filter((p) => thumbBlob(p)));
+    const photos = dayKeys; // only .length is used below: "any photos yet?"
+    const days = dateSet.size;
+    const streak = streakFromDates(dateSet);
     const title = h('div.card-title', h('h3', 'Progress photo'), h('button.link', { style: LINK_STYLE, onclick: (e) => { e.stopPropagation(); ctx.nav('body/photos'); } }, 'Open'));
     if (todays.length) {
       const p = todays[todays.length - 1];
+      const w = weightLabel((await weightForDate(ctx, today)) ?? p.weightKg, ctx); // before the URL: nothing awaits after it
       const img = h('img.ph-today-thumb', { alt: 'Today\'s photo' });
       const url = URL.createObjectURL(thumbBlob(p));
       img.onload = () => URL.revokeObjectURL(url); img.onerror = () => URL.revokeObjectURL(url);
       img.src = url;
-      const w = weightLabel(p.weightKg, ctx);
       return card({ class: 'tappable', onclick: () => ctx.nav('body/photos') }, title,
         h('div.row', img, h('div.grow',
           h('div.row', h('span.checkbox.checked', icon('check')), h('strong', `Day ${days}`)),

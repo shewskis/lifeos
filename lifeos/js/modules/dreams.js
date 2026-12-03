@@ -27,12 +27,17 @@ const STOPWORDS = new Set(('that this with were there then they them their have 
   'ought able above against').split(/\s+/));
 
 // ---------- record helpers (guard old / imported records) ----------
+function isDateKey(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = dates.parse(s);
+  return !Number.isNaN(d.getTime()) && dates.key(d) === s;
+}
 function rating(v) { const n = Number(v); return Number.isFinite(n) && n >= 1 && n <= 5 ? Math.round(n) : null; }
 function norm(r) {
   r = r || {};
   return {
     ...r,
-    date: typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? r.date : dates.today(),
+    date: isDateKey(r.date) ? r.date : dates.today(),
     title: typeof r.title === 'string' ? r.title : '',
     text: typeof r.text === 'string' ? r.text : '',
     tags: Array.isArray(r.tags) ? r.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim()) : [],
@@ -94,7 +99,7 @@ function toFormValues(d) {
 function toRecord(v, base) {
   return {
     ...(base || {}),
-    date: v.date || dates.today(),
+    date: isDateKey(v.date) ? v.date : dates.today(),
     title: oneLine(v.title),
     text: String(v.text || '').trim(),
     tags: cleanTags(v.tags),
@@ -107,18 +112,23 @@ function toRecord(v, base) {
 async function openAdd(ctx, preset = {}) {
   const v = await formSheet({ title: 'New dream', fields: fields(), values: toFormValues(norm({ date: dates.today(), ...preset })), saveLabel: 'Save dream' });
   if (!v) return null;
-  const rec = await ctx.db.put(STORE, toRecord(v));
-  toast('Dream saved');
-  return rec;
+  try {
+    const rec = await ctx.db.put(STORE, toRecord(v));
+    toast('Dream saved');
+    return rec;
+  } catch (e) { console.error(e); toast('Could not save dream'); return null; }
 }
 async function openEdit(ctx, d) {
   const v = await formSheet({
     title: 'Edit dream', fields: fields(), values: toFormValues(d), saveLabel: 'Save',
-    onDelete: async () => { await ctx.db.delete(STORE, d.id); toast('Dream deleted'); },
+    onDelete: async () => {
+      try { await ctx.db.delete(STORE, d.id); toast('Dream deleted'); }
+      catch (e) { console.error(e); toast('Could not delete dream'); }
+    },
   });
   if (!v) return;
-  await ctx.db.put(STORE, toRecord(v, d));
-  toast('Dream saved');
+  try { await ctx.db.put(STORE, toRecord(v, d)); toast('Dream saved'); }
+  catch (e) { console.error(e); toast('Could not save dream'); }
 }
 
 // ---------- pieces ----------
@@ -140,7 +150,7 @@ function row(ctx, d) {
     title: displayTitle(d),
     sub,
     right: d.lucid ? h('span.accent', { title: 'Lucid dream', 'aria-label': 'Lucid' }, icon('moon', 20)) : null,
-    onClick: () => openEdit(ctx, d),
+    onClick: () => openEdit(ctx, d).catch((e) => { console.error(e); toast('Could not open dream'); }),
   });
 }
 
@@ -214,27 +224,46 @@ export default {
 
   async render(container, ctx) {
     let rows = [];
+    let statsCache = null;
     let query = '';
     let tagFilter = null;
+    const PAGE = 30;
+    let listLimit = PAGE;
+    let disposed = false, loadGen = 0, rafId = 0, searchTimer = null;
 
     const statsHolder = h('div');
     const listHolder = h('div');
-    const input = h('input', { type: 'search', placeholder: 'Search dreams, tags' + ELLIPSIS, 'aria-label': 'Search dreams', autocomplete: 'off',
-      oninput: () => { query = input.value; drawList(); } });
+    const input = h('input', {
+      type: 'search', placeholder: 'Search dreams, tags' + ELLIPSIS, 'aria-label': 'Search dreams', autocomplete: 'off',
+      oninput: () => {
+        query = input.value;
+        listLimit = PAGE;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => { searchTimer = null; if (!disposed && container.isConnected) drawList(); }, 120);
+      },
+    });
     const search = h('div.search-bar', h('span.muted', { style: { display: 'flex' } }, icon('search', 20)), input);
-    container.append(statsHolder, search, listHolder, fab(() => openAdd(ctx), 'Add dream'));
+    const safeAdd = () => openAdd(ctx).catch((e) => { console.error(e); toast('Could not open dream form'); });
+    container.append(statsHolder, search, listHolder, fab(safeAdd, 'Add dream'));
 
-    const resetFilters = () => { query = ''; input.value = ''; tagFilter = null; drawStats(); drawList(); };
+    const resetFilters = () => { query = ''; input.value = ''; tagFilter = null; listLimit = PAGE; drawStats(); drawList(); };
+
+    const computeStats = () => {
+      if (!rows.length) return null;
+      const month = dates.today().slice(0, 7);
+      return {
+        thisMonth: rows.filter((d) => d.date.startsWith(month)).length,
+        lucidPct: Math.round((rows.filter((d) => d.lucid).length / rows.length) * 100),
+        sleep: avg(rows.map((d) => d.sleepQuality)),
+        streak: streakOf(rows),
+        top: tagCounts(rows).slice(0, 5),
+      };
+    };
 
     const drawStats = () => {
       clear(statsHolder);
-      if (!rows.length) return;
-      const month = dates.today().slice(0, 7);
-      const thisMonth = rows.filter((d) => d.date.startsWith(month)).length;
-      const lucidPct = Math.round((rows.filter((d) => d.lucid).length / rows.length) * 100);
-      const sleep = avg(rows.map((d) => d.sleepQuality));
-      const streak = streakOf(rows);
-      const top = tagCounts(rows).slice(0, 5);
+      if (!statsCache) return;
+      const { thisMonth, lucidPct, sleep, streak, top } = statsCache;
       statsHolder.append(card(
         h('div.stats', { style: { gridTemplateColumns: 'repeat(2, 1fr)' } },
           stat('This month', String(thisMonth), thisMonth === 1 ? 'dream logged' : 'dreams logged'),
@@ -244,7 +273,7 @@ export default {
         top.length ? h('div.chips.mt', { style: { gap: '8px' } }, top.map(([t, n]) => h('button.chip', {
           type: 'button', class: tagFilter === t ? 'accent' : '', 'aria-pressed': tagFilter === t ? 'true' : 'false',
           style: { minHeight: '36px', padding: '0 12px', fontSize: '13px' },
-          onclick: () => { tagFilter = tagFilter === t ? null : t; drawStats(); drawList(); },
+          onclick: () => { tagFilter = tagFilter === t ? null : t; listLimit = PAGE; drawStats(); drawList(); },
         }, '#' + t, h('span.muted', String(n))))) : null));
     };
 
@@ -264,8 +293,9 @@ export default {
           h('button.btn.sm.ghost', { type: 'button', onclick: resetFilters }, 'Clear')));
       }
       if (!filtered.length) { listHolder.append(empty('No matching dreams', 'Try another word or clear the filter.', 'search')); return; }
+      const shown = filtered.slice(0, listLimit);
       let curMonth = null, list = null;
-      for (const d of filtered) {
+      for (const d of shown) {
         const m = d.date.slice(0, 7);
         if (m !== curMonth) {
           curMonth = m;
@@ -275,13 +305,38 @@ export default {
         }
         list.append(row(ctx, d));
       }
+      if (filtered.length > shown.length) {
+        listHolder.append(h('button.btn.block.ghost.mt', { type: 'button', onclick: () => { listLimit += PAGE; drawList(); } }, `Show more (${filtered.length - shown.length} left)`));
+      }
     };
 
-    const load = async () => { rows = await loadAll(ctx); drawStats(); drawList(); };
+    const load = async () => {
+      const gen = ++loadGen;
+      const loaded = await loadAll(ctx);
+      if (disposed || gen !== loadGen || !container.isConnected) return;
+      rows = loaded;
+      statsCache = computeStats();
+      drawStats();
+      drawList();
+    };
+    const scheduleLoad = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) load().catch((e) => console.error('dreams load', e));
+      });
+    };
+
     await load();
-    const off = ctx.db.onChange(STORE, load);
-    if (ctx.params?.add === '1') openAdd(ctx);
-    return off;
+    const off = ctx.db.onChange(STORE, scheduleLoad);
+    if (ctx.params?.add === '1') safeAdd();
+    return () => {
+      disposed = true;
+      loadGen++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      off();
+    };
   },
 
   quickActions: [{ label: 'Dream', icon: 'moon', run: (ctx) => openAdd(ctx) }],
@@ -289,7 +344,7 @@ export default {
   async todayCard(ctx) {
     const todays = sortDesc((await ctx.db.where(STORE, 'date', dates.today())).map(norm));
     if (!todays.length) {
-      return h('div.card.tappable', { onclick: () => openAdd(ctx), role: 'button' },
+      return h('div.card.tappable', { onclick: () => openAdd(ctx).catch((e) => { console.error(e); toast('Could not open dream form'); }), role: 'button' },
         h('div.row', h('span.accent', { style: { display: 'flex' } }, icon('moon', 26)),
           h('div.grow', h('h3', { style: { marginBottom: '2px' } }, "Record this morning's dream"), h('div.small.muted', 'Dreams fade within minutes. Tap to jot it down.')),
           icon('chevron')));

@@ -90,8 +90,9 @@ p { margin: 0 0 8px; }
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; gap: 8px;
   padding: calc(10px + var(--safe-t)) 16px 10px;
-  background: color-mix(in srgb, var(--bg) 85%, transparent);
-  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  /* Opaque instead of a backdrop blur: a blur over scrolling content is re-rendered every frame and makes long lists
+     stutter on mid-range Android GPUs. */
+  background: var(--bg);
 }
 .topbar h1 { flex: 1; font-size: 22px; }
 .topbar .sub { font-size: 13px; color: var(--muted); }
@@ -108,8 +109,7 @@ main#view { flex: 1; padding: 4px 16px calc(var(--nav-h) + var(--safe-b) + 96px)
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
   display: flex; justify-content: space-around;
   height: calc(var(--nav-h) + var(--safe-b)); padding-bottom: var(--safe-b);
-  background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
-  backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+  background: var(--bg-elev); /* opaque, no backdrop blur: see .topbar */
   border-top: 1px solid var(--border);
 }
 .bottom-nav button {

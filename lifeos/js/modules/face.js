@@ -2,7 +2,7 @@
 // Store: faces { id, date 'YYYY-MM-DD', time 'HH:MM', angle 'front'|'left'|'right', blob (≤1080px JPEG), thumb (≤320px), note }
 // One photo per angle per day: retaking an angle replaces that day's photo for it.
 // The camera code is adapted from photos.js (modules may not import each other's internals).
-import { h, clear, dates, icon, toast, sheet, confirm, formSheet, segmented, empty, card, fab, resizeImage, pickFile } from '../ui.js';
+import { h, clear, dates, icon, toast, sheet, confirm, formSheet, segmented, empty, card, fab, resizeImages, freeCanvas, pickFile } from '../ui.js';
 
 const STORE = 'faces';
 const FULL_SIDE = 1080;
@@ -112,8 +112,8 @@ function byDay(photos) {
   }
   return [...map.values()].sort((a, b) => (a.date < b.date ? 1 : -1));
 }
-function streakDays(photos) {
-  const set = new Set(photos.map((p) => p.date));
+function streakDays(photos) { return streakFromDates(new Set(photos.map((p) => p.date))); }
+function streakFromDates(set) {
   let d = dates.today();
   if (!set.has(d)) d = dates.addDays(d, -1);
   let n = 0;
@@ -124,7 +124,8 @@ const countAngles = (day) => ANGLE_IDS.filter((a) => day?.[a]).length;
 
 /** Save (or replace) the photo for one angle on one day. */
 async function saveFace(ctx, sourceBlob, { date, angle, note = '' }) {
-  const [blob, thumb] = await Promise.all([resizeImage(sourceBlob, FULL_SIDE, 0.86), resizeImage(sourceBlob, THUMB_SIDE, 0.8)]);
+  // one decode for both sizes (two parallel decodes of a big gallery photo ran phones out of memory)
+  const [blob, thumb] = await resizeImages(sourceBlob, [[FULL_SIDE, 0.86], [THUMB_SIDE, 0.8]]);
   let d = date || dates.today();
   if (d > dates.today()) d = dates.today();
   const existing = (await ctx.db.where(STORE, 'date', d)).filter((p) => p.angle === angle);
@@ -193,7 +194,12 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
   });
   activeCameraClose = s.close;
   const body = s.body;
-  const onVisibility = () => { if (document.visibilityState === 'hidden') cancelCountdown(); }; // never shoot a paused camera
+  // Leaving the app: stop the countdown (never shoot a paused camera) and release the camera, which otherwise keeps
+  // running in the background. It restarts on return if the live view is still showing.
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') { cancelCountdown(); streamReq++; stopStream(); video.srcObject = null; }
+    else if (!closed && liveStage.isConnected && !stream) startStream();
+  };
   document.addEventListener('visibilitychange', onVisibility);
 
   const stopStream = () => { if (stream) { for (const t of stream.getTracks()) { try { t.stop(); } catch {} } stream = null; } };
@@ -321,7 +327,7 @@ async function openCamera(ctx, { angle: startAngle } = {}) {
     const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
     cv.getContext('2d').drawImage(video, sx, sy, cw, ch, 0, 0, cw, ch);
     if (navigator.vibrate) navigator.vibrate(15);
-    cv.toBlob((b) => { if (b) showPreview(b); else toast('Capture failed — try again'); }, 'image/jpeg', 0.92);
+    cv.toBlob((b) => { freeCanvas(cv); if (closed) return; if (b) showPreview(b); else toast('Capture failed — try again'); }, 'image/jpeg', 0.92);
   }
 
   function showPreview(blob) {
@@ -445,6 +451,7 @@ export default {
     let showDays = 20;
     let photos = [], days = [];
     let playTimer = null;
+    let disposed = false, loadSeq = 0, loadQueued = false;
     const stopPlay = () => { if (playTimer) { clearInterval(playTimer); playTimer = null; } };
 
     const header = h('div');
@@ -557,22 +564,28 @@ export default {
       } });
       const setPlay = () => { clear(playBtn); playBtn.append(icon(playTimer ? 'close' : 'chevron', 20), playTimer ? 'Pause' : 'Play'); };
       setPlay();
-      for (const p of list) pool.url(imgBlob(p));
       show(tlIndex);
       content.append(h('div.stack', img, label, slider, playBtn));
     };
 
+    // Only the newest load may draw, and nothing draws after cleanup (a late draw would refill the revoked URL pool).
     const load = async () => {
-      try { photos = await loadAll(ctx); } catch (e) { console.error(e); photos = []; }
+      const my = ++loadSeq;
+      let rows;
+      try { rows = await loadAll(ctx); } catch (e) { console.error(e); rows = []; }
+      if (disposed || my !== loadSeq) return;
+      photos = rows;
       days = byDay(photos);
       stopPlay();
       drawHeader();
       drawView();
     };
+    const scheduleLoad = () => { if (loadQueued || disposed) return; loadQueued = true; requestAnimationFrame(() => { loadQueued = false; load(); }); };
     await load();
-    const off = ctx.db.onChange(STORE, load);
+    const off = ctx.db.onChange(STORE, scheduleLoad);
     if (ctx.params?.add === '1') openCamera(ctx);
     return () => {
+      disposed = true;
       off(); stopPlay(); pool.revokeAll();
       if (activeCameraClose) { try { activeCameraClose(); } catch {} activeCameraClose = null; }
     };
@@ -582,11 +595,13 @@ export default {
 
   async todayCard(ctx) {
     injectStyle();
-    const photos = await loadAll(ctx);
+    // index keys + today's rows only: the Today screen never loads the whole face library
     const today = dates.today();
-    const day = byDay(photos.filter((p) => p.date === today))[0] || { date: today };
+    const [dayKeys, todayRows] = await Promise.all([ctx.db.indexKeys(STORE, 'date'), ctx.db.where(STORE, 'date', today)]);
+    const photos = dayKeys; // only .length is used below: "any photos yet?"
+    const day = byDay(todayRows.filter((p) => p && imgBlob(p)).map((p) => ({ ...p, angle: ANGLE_IDS.includes(p.angle) ? p.angle : 'front' })).sort((a, b) => ((a.time || '') < (b.time || '') ? -1 : 1)))[0] || { date: today };
     const n = countAngles(day);
-    const streak = streakDays(photos);
+    const streak = streakFromDates(new Set(dayKeys));
     const title = h('div.card-title', h('h3', 'Face photos'), h('button.link', { style: LINK_STYLE, onclick: (e) => { e.stopPropagation(); ctx.nav('body/face'); } }, 'Open'));
     if (!photos.length) {
       return card(title,

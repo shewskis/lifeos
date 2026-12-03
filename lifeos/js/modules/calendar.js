@@ -25,11 +25,12 @@ const COLOR_CSS = { '': 'var(--accent)', green: 'var(--good)', yellow: 'var(--wa
 const state = { view: 'month', month: dates.monthStart(dates.today()), selected: dates.today() };
 
 // ---------- record helpers ----------
+const isYMD = (k) => typeof k === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(k) && !Number.isNaN(dates.parse(k).getTime()) && dates.key(dates.parse(k)) === k;
 function norm(e) {
   e = e || {};
   return {
     ...e,
-    date: typeof e.date === 'string' && e.date ? e.date : dates.today(),
+    date: isYMD(e.date) ? e.date : dates.today(),
     time: typeof e.time === 'string' ? e.time : '',
     endTime: typeof e.endTime === 'string' ? e.endTime : '',
     title: (e.title || '').trim() || 'Untitled',
@@ -38,7 +39,7 @@ function norm(e) {
     allDay: !!e.allDay,
     color: Object.hasOwn(COLOR_CSS, e.color) ? e.color : '',
     recurrence: RECURRENCE.some((r) => r.value === e.recurrence) ? e.recurrence : 'none',
-    recurrenceEnd: typeof e.recurrenceEnd === 'string' ? e.recurrenceEnd : '',
+    recurrenceEnd: isYMD(e.recurrenceEnd) ? e.recurrenceEnd : '',
   };
 }
 /** 'Today · Fri 30 Oct' / 'Mon 2 Nov' */
@@ -62,6 +63,7 @@ function timeRange(ev) {
   return fmtTime(ev.time) + (isHM(ev.endTime) ? ' – ' + fmtTime(ev.endTime) : '');
 }
 function addMinutes(hm, mins) {
+  if (!isHM(hm)) return '';
   const [hh, mm] = hm.split(':').map(Number);
   const total = ((hh * 60 + mm + mins) % 1440 + 1440) % 1440;
   return dates.pad(Math.floor(total / 60)) + ':' + dates.pad(total % 60);
@@ -71,11 +73,11 @@ function nowHM() { const d = new Date(); return dates.pad(d.getHours()) + ':' + 
 /** Date keys on which `ev` occurs within [from, to] (inclusive). Expands recurrence in memory. */
 function occurrenceDates(ev, from, to) {
   const start = ev.date;
-  if (!start) return [];
+  if (!isYMD(start) || !isYMD(from) || !isYMD(to)) return [];
   if (!isRecurring(ev)) return start >= from && start <= to ? [start] : [];
   // Open-ended series are expanded up to 2 years past today (never stored), so old yearly events keep showing.
   let end = dates.addDays(dates.today(), HORIZON_DAYS);
-  if (ev.recurrenceEnd && ev.recurrenceEnd < end) end = ev.recurrenceEnd;
+  if (isYMD(ev.recurrenceEnd) && ev.recurrenceEnd < end) end = ev.recurrenceEnd;
   if (to < end) end = to;
   if (end < start) return [];
   const out = [];
@@ -83,11 +85,19 @@ function occurrenceDates(ev, from, to) {
     const step = ev.recurrence === 'daily' ? 1 : 7;
     let k = start;
     if (from > start) k = dates.addDays(start, Math.ceil(dates.daysBetween(start, from) / step) * step);
-    while (k <= end) { out.push(k); k = dates.addDays(k, step); }
+    let guard = 0;
+    while (k <= end && guard++ < 2000) { out.push(k); k = dates.addDays(k, step); }
   } else {
     const sd = dates.parse(start);
     const mStep = ev.recurrence === 'monthly' ? 1 : 12;
-    for (let i = 0; i < 1500; i++) {
+    // Jump directly to the first occurrence on or before `from` instead of iterating years from `start`.
+    let startI = 0;
+    if (from > start) {
+      const fd = dates.parse(from);
+      const mDiff = (fd.getFullYear() - sd.getFullYear()) * 12 + (fd.getMonth() - sd.getMonth());
+      startI = Math.max(0, Math.floor(mDiff / mStep));
+    }
+    for (let i = startI; i < startI + 1500; i++) {
       const y = sd.getFullYear(), m = sd.getMonth() + i * mStep;
       const firstOfMonth = dates.key(new Date(y, m, 1));
       if (firstOfMonth > end) break;
@@ -276,6 +286,7 @@ function parseICS(text) {
 /** Date of the n-th occurrence (RRULE COUNT=n) of a series starting on start, used as recurrenceEnd. */
 function countEnd(start, freq, n) {
   if (!Number.isFinite(n) || n < 1) return '';
+  n = Math.min(Math.floor(n), 5000);
   if (freq === 'daily') return dates.addDays(start, n - 1);
   if (freq === 'weekly') return dates.addDays(start, (n - 1) * 7);
   const sd = dates.parse(start);
@@ -291,22 +302,26 @@ async function importICS(ctx) {
   let parsed;
   try { parsed = parseICS(await file.text()); } catch (e) { console.error(e); toast('Could not read that file'); return; }
   if (!parsed.length) { toast('No events found in that file'); return; }
-  const existing = await ctx.db.all(STORE);
-  const seen = new Set(existing.map((e) => dupKey(e)));
-  const fresh = [];
-  for (const ev of parsed) { const k = dupKey(ev); if (seen.has(k)) continue; seen.add(k); fresh.push(ev); }
-  if (!fresh.length) { toast(`All ${parsed.length} events were already in your calendar`); return; }
-  await ctx.db.putMany(STORE, fresh);
-  const skipped = parsed.length - fresh.length;
-  toast(`Imported ${fresh.length} event${fresh.length === 1 ? '' : 's'}` + (skipped ? ` · ${skipped} duplicate${skipped === 1 ? '' : 's'} skipped` : ''));
+  try {
+    const existing = await ctx.db.all(STORE);
+    const seen = new Set(existing.map((e) => dupKey(e)));
+    const fresh = [];
+    for (const ev of parsed) { const k = dupKey(ev); if (seen.has(k)) continue; seen.add(k); fresh.push(ev); }
+    if (!fresh.length) { toast(`All ${parsed.length} events were already in your calendar`); return; }
+    await ctx.db.putMany(STORE, fresh);
+    const skipped = parsed.length - fresh.length;
+    toast(`Imported ${fresh.length} event${fresh.length === 1 ? '' : 's'}` + (skipped ? ` · ${skipped} duplicate${skipped === 1 ? '' : 's'} skipped` : ''));
+  } catch (e) { console.error(e); toast('Could not import calendar'); }
 }
 function dupKey(e) { return String(e?.title || '').trim().toLowerCase() + '|' + (e?.date || ''); }
 
 async function exportICS(ctx) {
-  const events = await ctx.db.all(STORE, { index: 'date' });
-  if (!events.length) { toast('No events to export yet'); return; }
-  downloadText('lifeos-calendar.ics', buildICS(events), 'text/calendar');
-  toast(`Exported ${events.length} event${events.length === 1 ? '' : 's'}`);
+  try {
+    const events = await ctx.db.all(STORE, { index: 'date' });
+    if (!events.length) { toast('No events to export yet'); return; }
+    downloadText('lifeos-calendar.ics', buildICS(events), 'text/calendar');
+    toast(`Exported ${events.length} event${events.length === 1 ? '' : 's'}`);
+  } catch (e) { console.error(e); toast('Could not export calendar'); }
 }
 
 // ---------- add / edit sheet ----------
@@ -362,9 +377,11 @@ function eventSheet({ title, values, onDelete, occDate }) {
       } }, icon('calendar', 18), 'Open in Google Calendar'));
     const actions = [];
     if (onDelete) actions.push({ label: 'Delete', danger: true, onClick: async () => {
-      const ok = await confirm(values.recurrence && values.recurrence !== 'none' ? 'Delete this event and all its repeats? This cannot be undone.' : 'Delete this event? This cannot be undone.');
-      if (!ok) return false;
-      await onDelete(); resolve(null); return true;
+      try {
+        const ok = await confirm(values.recurrence && values.recurrence !== 'none' ? 'Delete this event and all its repeats? This cannot be undone.' : 'Delete this event? This cannot be undone.');
+        if (!ok) return false;
+        await onDelete(); resolve(null); return true;
+      } catch (e) { console.error(e); toast('Could not delete event'); return false; }
     } });
     actions.push({ label: 'Save', primary: true, onClick: () => { const err = f.validate(); if (err) { toast(err); return false; } resolve(cleanValues(f.values())); } });
     const s = sheet({ title, content: [f.el, extra], actions, onClose: () => resolve(null) });
@@ -380,10 +397,10 @@ function eventSheet({ title, values, onDelete, occDate }) {
 }
 
 async function openAdd(ctx, date) {
-  const v = await eventSheet({ title: 'New event', values: { date: date || dates.today(), allDay: false, recurrence: 'none', color: '' } });
+  const v = await eventSheet({ title: 'New event', values: { date: isYMD(date) ? date : dates.today(), allDay: false, recurrence: 'none', color: '' } });
   if (!v) return;
-  await ctx.db.put(STORE, v);
-  toast('Event added');
+  try { await ctx.db.put(STORE, v); toast('Event added'); }
+  catch (e) { console.error(e); toast('Could not save event'); }
 }
 async function openEdit(ctx, ev, occDate) {
   const fresh = (ev.id && await ctx.db.get(STORE, ev.id).catch(() => null)) || ev;
@@ -393,8 +410,8 @@ async function openEdit(ctx, ev, occDate) {
     onDelete: async () => { await ctx.db.delete(STORE, rec.id); toast('Event deleted'); },
   });
   if (!v) return;
-  await ctx.db.put(STORE, { ...fresh, ...v });
-  toast('Saved');
+  try { await ctx.db.put(STORE, { ...fresh, ...v }); toast('Saved'); }
+  catch (e) { console.error(e); toast('Could not save event'); }
 }
 
 // ---------- rows ----------
@@ -405,7 +422,7 @@ function eventRow(ctx, occ, { showDate = false } = {}) {
     leading: h('span.priority-dot', { style: { background: colorOf(ev) } }),
     title: ev.title, sub,
     right: isRecurring(ev) ? h('span.muted', { title: 'Repeats ' + RECUR_WORD[ev.recurrence] }, icon('refresh', 16)) : null,
-    onClick: () => openEdit(ctx, ev, occ.date),
+    onClick: () => openEdit(ctx, ev, occ.date).catch((e) => { console.error(e); toast('Could not open event'); }),
   });
 }
 function taskRow(ctx, t) {
@@ -420,13 +437,18 @@ function taskRow(ctx, t) {
 }
 
 // ---------- month view ----------
+const dowHeaderCache = {};
 function weekdayHeader(weekStart) {
-  const startDow = weekStart === 'sun' ? 0 : 1;
-  const ref = new Date(2023, 0, 1); // a Sunday
-  return Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(ref); d.setDate(ref.getDate() + ((startDow + i) % 7));
-    return h('div.cal-dow', d.toLocaleDateString(undefined, { weekday: 'short' }).slice(0, 2));
-  });
+  const k = weekStart === 'sun' ? 'sun' : 'mon';
+  if (!dowHeaderCache[k]) {
+    const startDow = k === 'sun' ? 0 : 1;
+    const ref = new Date(2023, 0, 1); // a Sunday
+    dowHeaderCache[k] = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(ref); d.setDate(ref.getDate() + ((startDow + i) % 7));
+      return d.toLocaleDateString(undefined, { weekday: 'short' }).slice(0, 2);
+    });
+  }
+  return dowHeaderCache[k].map((lbl) => h('div.cal-dow', lbl));
 }
 function gridRange(monthKey, weekStart) {
   const startDow = weekStart === 'sun' ? 0 : 1;
@@ -503,6 +525,7 @@ function onSwipe(el, fn) {
   });
 }
 
+let scrollRafId = 0;
 async function drawMonth(ctx, out, events, redraw) {
   const weekStart = ctx.settings.get('weekStart', 'mon');
   const today = dates.today();
@@ -515,12 +538,16 @@ async function drawMonth(ctx, out, events, redraw) {
 
   const shift = (n) => { shiftMonth(n); redraw(); };
   const toToday = () => { goMonth(today, today); redraw(); };
-  const scrollToDay = () => requestAnimationFrame(() => {
-    const el = document.querySelector('.cal-daycard');
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    if (r.top > window.innerHeight - 160) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  });
+  const scrollToDay = () => {
+    if (scrollRafId) cancelAnimationFrame(scrollRafId);
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = 0;
+      const el = document.querySelector('.cal-daycard');
+      if (!el || !el.isConnected) return;
+      const r = el.getBoundingClientRect();
+      if (r.top > window.innerHeight - 160) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
 
   const grid = h('div.cal-grid', weekdayHeader(weekStart));
   for (let k = from; k <= to; k = dates.addDays(k, 1)) {
@@ -540,13 +567,13 @@ async function drawMonth(ctx, out, events, redraw) {
       onclick: () => {
         if (Date.now() - Number(grid.dataset.swiped || 0) < 400) return; // the tap that ended a swipe
         if (Date.now() - pressedAt < 700) return;                      // the click after a long-press
-        if (key === state.selected) { openAdd(ctx, key); return; }     // second tap on the selected day = add to it
+        if (key === state.selected) { openAdd(ctx, key).catch((e) => { console.error(e); toast('Could not open event form'); }); return; } // second tap on the selected day = add to it
         state.selected = key;
         if (!inMonth) state.month = dates.monthStart(key);
-        redraw().then(scrollToDay);
+        redraw().then(scrollToDay).catch((e) => console.error('calendar draw', e));
       },
     }, h('span', String(Number(key.slice(8)))), dots.length ? h('div.dots', dots) : null);
-    longPress(cell, () => { pressedAt = Date.now(); state.selected = key; if (!inMonth) state.month = dates.monthStart(key); openAdd(ctx, key); redraw(); });
+    longPress(cell, () => { pressedAt = Date.now(); state.selected = key; if (!inMonth) state.month = dates.monthStart(key); openAdd(ctx, key).catch((e) => { console.error(e); toast('Could not open event form'); }); redraw(); });
     grid.append(cell);
   }
   onSwipe(grid, shift);
@@ -557,7 +584,7 @@ async function drawMonth(ctx, out, events, redraw) {
       h('button.icon-btn', { type: 'button', 'aria-label': 'Previous month', onclick: () => shift(-1) }, icon('back')),
       h('button.cal-title', {
         type: 'button', 'aria-label': `${dates.monthLabel(state.month)}, choose another month`,
-        onclick: async () => { const m = await pickMonth(); if (m) { goMonth(m); redraw(); } },
+        onclick: async () => { try { const m = await pickMonth(); if (m) { goMonth(m); redraw(); } } catch (e) { console.error(e); } },
       }, dates.monthLabel(state.month), h('span.cal-caret', '▾')),
       offToday ? h('button.btn.sm.ghost.cal-today', { type: 'button', onclick: toToday }, 'Today') : null,
       h('button.icon-btn', { type: 'button', 'aria-label': 'Next month', onclick: () => shift(1) }, icon('chevron'))),
@@ -588,7 +615,7 @@ async function drawMonth(ctx, out, events, redraw) {
             isRel ? h('div.small.muted', full) : null);
         })(),
         h('button.icon-btn', { type: 'button', 'aria-label': 'Next day', onclick: () => stepDay(1) }, icon('chevron', 20))),
-      h('button.btn.sm.primary', { type: 'button', onclick: () => openAdd(ctx, sel) }, icon('plus', 16), 'Add')));
+      h('button.btn.sm.primary', { type: 'button', onclick: () => openAdd(ctx, sel).catch((e) => { console.error(e); toast('Could not open event form'); }) }, icon('plus', 16), 'Add')));
   if (!dayEv.length && !dayTasks.length) {
     dayCard.append(h('p.muted.small', { style: { textAlign: 'center', padding: '8px 0 4px', margin: '0' } }, 'Nothing planned for this day.'));
   } else {
@@ -606,8 +633,8 @@ async function drawMonth(ctx, out, events, redraw) {
 function importExportBlock(ctx) {
   return h('div.stack',
     h('div.row',
-      h('button.btn.sm.grow', { onclick: () => importICS(ctx) }, icon('upload', 16), 'Import .ics'),
-      h('button.btn.sm.grow', { onclick: () => exportICS(ctx) }, icon('download', 16), 'Export .ics')),
+      h('button.btn.sm.grow', { onclick: () => importICS(ctx).catch((e) => { console.error(e); toast('Could not import calendar'); }) }, icon('upload', 16), 'Import .ics'),
+      h('button.btn.sm.grow', { onclick: () => exportICS(ctx).catch((e) => { console.error(e); toast('Could not export calendar'); }) }, icon('download', 16), 'Export .ics')),
     h('div.notice.info.small', 'Android does not let web apps read the system calendar. Export your Google Calendar as .ics (Settings → Import & export) and import it here, or add events to Google Calendar with the button inside each event. Google downloads a .zip — unzip it and pick the .ics inside.'));
 }
 
@@ -637,7 +664,6 @@ async function drawAgenda(ctx, body, events) {
 }
 
 // ---------- AI actions: private helpers ----------
-const isYMD = (k) => typeof k === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(k) && dates.key(dates.parse(k)) === k;
 /** Validate an optional 'YYYY-MM-DD' arg; returns the value or `def` when absent. */
 function argDate(v, name, def) {
   if (v === undefined || v === null || v === '') return def;
@@ -738,12 +764,12 @@ let drawToken = 0;
 async function draw(ctx, body, events) {
   const token = ++drawToken;
   if (!events) events = await ctx.db.all(STORE, { index: 'date' });
-  if (token !== drawToken) return;
+  if (token !== drawToken || !body.isConnected) return;
   const frag = h('div');
   // Handlers inside the view must redraw the real body, never `frag` (it is emptied into body below and then detached).
   const redraw = () => draw(ctx, body, events);
   if (state.view === 'agenda') await drawAgenda(ctx, frag, events); else await drawMonth(ctx, frag, events, redraw);
-  if (token !== drawToken) return;
+  if (token !== drawToken || !body.isConnected) return;
   clear(body);
   while (frag.firstChild) body.append(frag.firstChild);
 }
@@ -759,28 +785,43 @@ export default {
 
   async render(container, ctx) {
     state.view = ctx.settings.get('calendar:view', 'month') === 'agenda' ? 'agenda' : 'month';
-    if (ctx.params?.date && /^\d{4}-\d{2}-\d{2}$/.test(ctx.params.date)) { state.selected = ctx.params.date; state.month = dates.monthStart(ctx.params.date); state.view = 'month'; }
-    else if (Math.abs(dates.daysBetween(dates.today(), state.selected)) > 60) { state.selected = dates.today(); state.month = dates.monthStart(dates.today()); }
+    if (isYMD(ctx.params?.date)) { state.selected = ctx.params.date; state.month = dates.monthStart(ctx.params.date); state.view = 'month'; }
+    else if (!isYMD(state.selected) || Math.abs(dates.daysBetween(dates.today(), state.selected)) > 60) { state.selected = dates.today(); state.month = dates.monthStart(dates.today()); }
 
+    let disposed = false, rafId = 0;
     const body = h('div');
+    const scheduleDraw = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed && body.isConnected) draw(ctx, body).catch((e) => console.error('calendar draw', e));
+      });
+    };
     const seg = segmented([{ value: 'month', label: 'Month' }, { value: 'agenda', label: 'Agenda' }], state.view, (v) => {
-      state.view = v; ctx.settings.set('calendar:view', v); draw(ctx, body);
+      state.view = v; ctx.settings.set('calendar:view', v); scheduleDraw();
     });
-    container.append(h('div.mb', seg), body, fab(() => openAdd(ctx, state.view === 'month' ? state.selected : dates.today()), 'Add event'));
+    container.append(h('div.mb', seg), body, fab(() => openAdd(ctx, state.view === 'month' ? state.selected : dates.today()).catch((e) => { console.error(e); toast('Could not open event form'); }), 'Add event'));
 
     await draw(ctx, body);
-    if (ctx.params?.add === '1') openAdd(ctx, state.view === 'month' ? state.selected : dates.today());
+    if (!disposed && ctx.params?.add === '1') openAdd(ctx, state.view === 'month' ? state.selected : dates.today()).catch((e) => { console.error(e); toast('Could not open event form'); });
 
-    const offEvents = ctx.db.onChange(STORE, () => draw(ctx, body));
-    const offTasks = ctx.db.onChange('tasks', () => draw(ctx, body));
-    return () => { offEvents(); offTasks(); drawToken++; };
+    const offEvents = ctx.db.onChange(STORE, scheduleDraw);
+    const offTasks = ctx.db.onChange('tasks', scheduleDraw);
+    return () => {
+      disposed = true;
+      drawToken++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (scrollRafId) { cancelAnimationFrame(scrollRafId); scrollRafId = 0; }
+      offEvents(); offTasks();
+    };
   },
 
   quickActions: [{ label: 'Event', icon: 'calendar', run: (ctx) => openAdd(ctx, dates.today()) }],
 
   async todayCard(ctx) {
     const today = dates.today(), tomorrow = dates.addDays(today, 1);
-    const events = await ctx.db.all(STORE);
+    // Events starting after tomorrow can never occur today or tomorrow (even if recurring).
+    const events = await ctx.db.range(STORE, null, tomorrow);
     if (!events.length) return null;
     const now = nowHM();
     const occ = expand(events, today, tomorrow).filter((o) => o.date !== today || !isTimed(o.ev) || (isHM(o.ev.endTime) ? o.ev.endTime : addMinutes(o.ev.time, 30)) >= now);

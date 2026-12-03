@@ -58,7 +58,7 @@ function norm(n) {
   if (!n) return null;
   return {
     ...n,
-    date: isDateKey(n.date) ? n.date : String(n.date ?? dates.today()),
+    date: isDateKey(n.date) ? n.date : dates.today(),
     time: isHM(n.time) ? n.time : '',
     text: String(n.text ?? ''),
     mood: clamp15(n.mood), energy: clamp15(n.energy),
@@ -123,7 +123,10 @@ async function editNote(ctx, note) {
     onDelete: async () => {
       try {
         await ctx.db.delete(STORE, n.id);
-        toast('Note deleted', { action: 'Undo', onAction: () => ctx.db.put(STORE, note) });
+        toast('Note deleted', {
+          action: 'Undo',
+          onAction: () => ctx.db.put(STORE, note).catch((e) => { console.error(e); toast('Could not undo'); }),
+        });
       } catch (e) { console.error(e); toast('Could not delete note'); }
     },
   });
@@ -212,14 +215,31 @@ export default {
     const today = dates.today();
     let selected = isDateKey(ctx.params?.date) && ctx.params.date <= today ? ctx.params.date : today;
     let query = '';
-    let showAll = false;
+    let pastLimit = PAGE;
     let all = [];
+    let allDays = [];
     let draftTimer = null;
+    let focusTimer = null;
+    let searchTimer = null;
+    let disposed = false;
+    let loadGen = 0;
+    let rafId = 0;
+    const labelCache = new Map();
+    const cachedLabel = (k) => {
+      let v = labelCache.get(k);
+      if (v === undefined) { v = dates.label(k); labelCache.set(k, v); }
+      return v;
+    };
 
     container.append(h('style', STYLE));
     const navHolder = h('div'), composeHolder = h('div'), dayHolder = h('div'), pinnedHolder = h('div'), chartHolder = h('div'), listHolder = h('div');
     const searchInput = h('input', { type: 'search', placeholder: 'Search notes and tags', 'aria-label': 'Search notes' });
-    searchInput.addEventListener('input', () => { query = searchInput.value; showAll = false; drawPast(); });
+    searchInput.addEventListener('input', () => {
+      query = searchInput.value;
+      pastLimit = PAGE;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { searchTimer = null; if (!disposed && container.isConnected) drawPast(); }, 120);
+    });
     const pastHolder = h('div', h('div.section-title', 'Past days'), h('div.search-bar', icon('search', 18), searchInput), listHolder);
     container.append(navHolder, composeHolder, dayHolder, pinnedHolder, chartHolder, pastHolder);
 
@@ -230,6 +250,10 @@ export default {
       if (comp) writeDraft(comp.date, { text: comp.ta.value, mood: comp.mood, energy: comp.energy, tags: comp.tags.value });
     };
     const scheduleDraft = () => { clearTimeout(draftTimer); draftTimer = setTimeout(flushDraft, 400); comp?.refresh(); };
+    // Flush draft if Android backgrounds or closes the PWA tab before router cleanup runs.
+    const onVisChange = () => { if (document.hidden) flushDraft(); };
+    document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('pagehide', flushDraft);
 
     function picker(kind, labels, get, set) {
       const wrap = h('div.notes-pick', { class: kind }, h('span.lbl', kind === 'mood' ? 'Mood' : 'Energy'));
@@ -246,6 +270,7 @@ export default {
 
     function drawComposer(focus = false) {
       if (comp) flushDraft();
+      if (focusTimer) { clearTimeout(focusTimer); focusTimer = null; }
       clear(composeHolder);
       const date = selected;
       const d = readDraft(date) || {};
@@ -258,20 +283,21 @@ export default {
       const energyPick = picker('energy', (v) => [String(v), ENERGY[v]], () => st.energy, (v) => { st.energy = v; });
       const saveBtn = h('button.btn.primary', { type: 'button', onclick: () => saveNew() }, icon('plus', 18), 'Add note');
       st.refresh = () => { saveBtn.disabled = !(ta.value.trim() || st.mood != null || st.energy != null); };
-      st.reset = () => { ta.value = ''; tags.value = ''; st.mood = null; st.energy = null; moodPick.paint(); energyPick.paint(); st.refresh(); writeDraft(date, null); };
+      st.reset = () => { clearTimeout(draftTimer); draftTimer = null; ta.value = ''; tags.value = ''; st.mood = null; st.energy = null; moodPick.paint(); energyPick.paint(); st.refresh(); writeDraft(date, null); };
       ta.addEventListener('input', scheduleDraft);
       tags.addEventListener('input', scheduleDraft);
       ta.addEventListener('blur', flushDraft);
+      tags.addEventListener('blur', flushDraft);
       // Ctrl/Cmd+Enter saves on a keyboard; on a phone the button is right there.
       ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveNew(); } });
       comp = st;
       composeHolder.append(card(
-        h('div.card-title', h('h3', date === today ? 'New note' : `New note for ${dates.label(date)}`),
+        h('div.card-title', h('h3', date === today ? 'New note' : `New note for ${cachedLabel(date)}`),
           date === today ? h('span.small.muted', timeLabel(nowHM())) : null),
         ta, moodPick, energyPick,
         h('div.notes-compose-foot', tags, saveBtn)));
       st.refresh();
-      if (focus) setTimeout(() => ta.focus(), 120);
+      if (focus) focusTimer = setTimeout(() => { focusTimer = null; if (!disposed && ta.isConnected) ta.focus(); }, 120);
     }
 
     let saving = false;
@@ -318,7 +344,7 @@ export default {
     function noteRow(n, { showDate = false } = {}) {
       let pressedAt = 0;
       const chips = [];
-      const when = [showDate ? dates.label(n.date) : null, n.time ? timeLabel(n.time) : null].filter(Boolean).join(' · ');
+      const when = [showDate ? cachedLabel(n.date) : null, n.time ? timeLabel(n.time) : null].filter(Boolean).join(' · ');
       if (when) chips.push(h('span.small.muted', when));
       if (n.energy != null) chips.push(h('span.chip.good', `⚡ ${n.energy}`));
       for (const t of n.tags.slice(0, 4)) chips.push(h('span.chip', '#' + t));
@@ -327,7 +353,7 @@ export default {
         leading: h('span.notes-emoji', moodEmoji(n.mood) || '📝'),
         title: n.text.trim() || (n.mood != null ? `Feeling ${MOOD[n.mood][1].toLowerCase()}` : 'Check-in'),
         sub: chips.length ? chips : null,
-        onClick: () => { if (Date.now() - pressedAt < 700) return; editNote(ctx, n).catch(console.error); },
+        onClick: () => { if (Date.now() - pressedAt < 700) return; editNote(ctx, n).catch((e) => { console.error(e); toast('Could not open note'); }); },
         onLongPress: async () => {
           pressedAt = Date.now();
           try { await db.put(STORE, { ...n, pinned: !n.pinned }); toast(n.pinned ? 'Unpinned' : 'Pinned'); } catch (e) { console.error(e); toast('Could not update note'); }
@@ -359,7 +385,7 @@ export default {
     function drawChart() {
       clear(chartHolder);
       const from = dates.addDays(today, -29);
-      const days = byDay(all.filter((n) => n.date >= from && n.date <= today)).reverse();
+      const days = allDays.filter((d) => d.date >= from && d.date <= today).reverse();
       const mp = days.filter((d) => d.mood != null).map((d) => ({ x: d.date, y: d.mood }));
       const ep = days.filter((d) => d.energy != null).map((d) => ({ x: d.date, y: d.energy }));
       const c = card(h('div.card-title', h('h3', 'Mood & energy'), h('span.small.muted', 'Daily average · 30 days')));
@@ -384,42 +410,64 @@ export default {
       const q = query.trim().toLowerCase();
       if (q) {
         // Searching: show the matching notes themselves.
-        const hits = all.filter((n) => `${n.text} ${n.tags.join(' ')} ${n.date} ${dates.label(n.date)}`.toLowerCase().includes(q));
+        const hits = all.filter((n) => `${n.text} ${n.tags.join(' ')} ${n.date} ${cachedLabel(n.date)}`.toLowerCase().includes(q));
         if (!hits.length) { listHolder.append(empty('Nothing matches', 'Try another word, a tag or a date.', 'search')); return; }
-        const shown = showAll ? hits : hits.slice(0, PAGE);
+        const shown = hits.slice(0, pastLimit);
         const c = card(h('div.list', shown.map((n) => noteRow(n, { showDate: true }))));
-        if (hits.length > shown.length) c.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { showAll = true; drawPast(); } }, `Show all ${hits.length}`));
+        if (hits.length > shown.length) c.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { pastLimit += PAGE; drawPast(); } }, `Show more (${hits.length - shown.length} left)`));
         listHolder.append(c);
         return;
       }
-      const days = byDay(all.filter((n) => n.date !== selected));
+      const days = allDays.filter((d) => d.date !== selected);
       if (!days.length) {
         listHolder.append(empty('No past notes yet', 'Write as many notes a day as you like. Use the arrows to add notes to earlier days.', 'note'));
         return;
       }
-      const shown = showAll ? days : days.slice(0, PAGE);
+      const shown = days.slice(0, pastLimit);
       const c = card(h('div.list', shown.map((d) => listItem({
         leading: h('span.notes-emoji', d.mood != null ? moodEmoji(Math.round(d.mood)) : '📝'),
-        title: h('span', dates.label(d.date), h('span.small.muted', `  ${d.notes.length} note${d.notes.length === 1 ? '' : 's'}`)),
+        title: h('span', cachedLabel(d.date), h('span.small.muted', `  ${d.notes.length} note${d.notes.length === 1 ? '' : 's'}`)),
         sub: snippet(d.notes.map((n) => n.text.trim()).filter(Boolean).join(' · '), 90) || (d.tags.length ? d.tags.map((t) => '#' + t).join(' ') : 'Mood check-in'),
         right: icon('chevron', 18),
         onClick: () => select(d.date),
       }))));
-      if (days.length > shown.length) c.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { showAll = true; drawPast(); } }, `Show all ${days.length} days`));
+      if (days.length > shown.length) c.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { pastLimit += PAGE; drawPast(); } }, `Show more (${days.length - shown.length} days left)`));
       listHolder.append(c);
     }
 
     async function load() {
-      all = await allNotes(db);
+      const gen = ++loadGen;
+      const loaded = await allNotes(db);
+      if (disposed || gen !== loadGen || !container.isConnected) return;
+      all = loaded;
+      allDays = byDay(all);
       drawDay(); drawPinned(); drawChart(); drawPast();
     }
+    const scheduleLoad = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) load().catch((e) => console.error('notes load', e));
+      });
+    };
 
     drawNav();
     drawComposer(ctx.params?.add === '1');
     await load();
-    const off = db.onChange(STORE, load);
+    const off = db.onChange(STORE, scheduleLoad);
 
-    return () => { off(); flushDraft(); comp = null; };
+    return () => {
+      disposed = true;
+      loadGen++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (focusTimer) { clearTimeout(focusTimer); focusTimer = null; }
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('pagehide', flushDraft);
+      off();
+      flushDraft();
+      comp = null;
+    };
   },
 
   quickActions: [{ label: 'Note', icon: 'note', run: async (ctx) => ctx.nav('mind/notes?add=1') }],

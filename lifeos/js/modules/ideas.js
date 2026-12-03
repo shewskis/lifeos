@@ -30,7 +30,11 @@ const STYLE = `
 `;
 
 // ---------- record helpers ----------
-function isDateKey(s) { return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s); }
+function isDateKey(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = dates.parse(s);
+  return !Number.isNaN(d.getTime()) && dates.key(d) === s;
+}
 /** Arrays (from the form's tags field) and strings go through the same splitter, so "#app #home", "app, home" and
  *  "app home" all store ['app', 'home'] — the same shape the quick-capture bar produces. */
 function parseTags(v) {
@@ -54,7 +58,7 @@ function snippet(text, n = 90) { const t = String(text || '').replace(/\s+/g, ' 
 function isActive(r) { return r.status === 'new' || r.status === 'exploring'; }
 /** Newest first: by date, then by creation time. */
 function sortDesc(rows) { return rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.createdAt || 0) - (a.createdAt || 0))); }
-async function allIdeas(db) { return sortDesc((await db.all(STORE)).map(norm)); }
+async function allIdeas(db) { return sortDesc((await db.all(STORE)).map(norm).filter(Boolean)); }
 
 /** Quick-capture text → record fields. "#tags" anywhere become tags. Tags trailing the line are removed from the title
  *  ("Sell the bike #money" → "Sell the bike"); a tag inside the sentence keeps its word ("app for #gym buddies" → "app for
@@ -135,8 +139,9 @@ export default {
     let filter = ctx.settings.get('ideas:filter', 'active');
     if (!FILTERS.some((f) => f.value === filter)) filter = 'active';
     let query = '';
-    let showAll = false;
+    let listLimit = PAGE;
     let ideas = [];
+    let disposed = false, loadGen = 0, rafId = 0, searchTimer = null, addTimer = null;
 
     container.append(h('style', STYLE));
 
@@ -149,7 +154,7 @@ export default {
       input.value = ''; // cleared synchronously so a second Enter / "+" tap during the write cannot capture the same text twice
       try {
         await db.put(STORE, norm({ ...parsed, date: dates.today(), status: 'new', starred: false }));
-        input.focus();
+        if (input.isConnected) input.focus();
         if (filter !== 'active') { filter = 'active'; ctx.settings.set('ideas:filter', filter); seg.setValue(filter); }
         toast('Idea captured');
       } catch (e) {
@@ -161,16 +166,21 @@ export default {
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
     const bar = h('div.search-bar', icon('bulb', 20), input, h('button.icon-btn.accent', { type: 'button', 'aria-label': 'Add idea', onclick: submit }, icon('plus', 26)));
 
-    const seg = segmented(FILTERS, filter, (v) => { filter = v; showAll = false; ctx.settings.set('ideas:filter', v); draw(); });
+    const seg = segmented(FILTERS, filter, (v) => { filter = v; listLimit = PAGE; ctx.settings.set('ideas:filter', v); draw(); });
     seg.classList.add('idea-filter');
     const countEl = h('div.idea-count');
     const searchInput = h('input', { type: 'search', placeholder: 'Search ideas and tags', 'aria-label': 'Search ideas' });
-    searchInput.addEventListener('input', () => { query = searchInput.value; showAll = false; draw(); });
+    searchInput.addEventListener('input', () => {
+      query = searchInput.value;
+      listLimit = PAGE;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { searchTimer = null; if (!disposed && container.isConnected) draw(); }, 120);
+    });
     // The search bar lives outside listHolder: draw() clears that holder on every keystroke, and detaching the focused
     // input would blur it and close the phone keyboard after each character.
     const search = h('div.search-bar.hidden', icon('search', 18), searchInput);
     const listHolder = h('div');
-    container.append(bar, seg, countEl, search, listHolder, fab(() => openSheet(ctx, null).catch(console.error), 'New idea'));
+    container.append(bar, seg, countEl, search, listHolder, fab(() => openSheet(ctx, null).catch((e) => { console.error(e); toast('Could not open idea form'); }), 'New idea'));
 
     // Shared across rows: a long-press re-renders every row under the finger, so a per-row flag would never see the click.
     let lastLongPressAt = 0;
@@ -193,7 +203,7 @@ export default {
           ? h('button.icon-btn', { type: 'button', 'aria-label': 'Mark done', onclick: (e) => { e.stopPropagation(); setStatus(ctx, r, 'done'); } }, icon('check', 20))
           : h('button.icon-btn', { type: 'button', 'aria-label': 'Reopen', onclick: (e) => { e.stopPropagation(); setStatus(ctx, r, 'new'); } }, icon('refresh', 18)),
         done: r.status === 'done',
-        onClick: () => { if (Date.now() - lastLongPressAt < 700) return; openSheet(ctx, r).catch(console.error); },
+        onClick: () => { if (Date.now() - lastLongPressAt < 700) return; openSheet(ctx, r).catch((e) => { console.error(e); toast('Could not open idea'); }); },
         onLongPress: () => { lastLongPressAt = Date.now(); toggleStar(ctx, r); },
       });
     }
@@ -231,39 +241,74 @@ export default {
         else listHolder.append(empty('Nothing done yet', 'Mark an idea done with the ✓ on its row.', 'check'));
         return;
       }
-      const shown = showAll ? rows : rows.slice(0, PAGE);
+      const shown = rows.slice(0, listLimit);
       const c = card(h('div.list', shown.map(row)));
-      if (rows.length > shown.length) c.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { showAll = true; draw(); } }, `Show all ${rows.length}`));
+      if (rows.length > shown.length) c.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { listLimit += PAGE; draw(); } }, `Show more (${rows.length - shown.length} left)`));
       listHolder.append(c);
       if (filter === 'active' && rows.length) listHolder.append(h('p.small.muted', { style: { textAlign: 'center', margin: '10px 0 0' } }, 'Tap an idea to add details or park it · long-press to star'));
     }
 
-    async function load() { ideas = await allIdeas(db); draw(); }
-    await load();
-    if (ctx.params?.add === '1') setTimeout(() => input.focus(), 150);
+    async function load() {
+      const gen = ++loadGen;
+      const loaded = await allIdeas(db);
+      if (disposed || gen !== loadGen || !container.isConnected) return;
+      ideas = loaded;
+      draw();
+    }
+    const scheduleLoad = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) load().catch((e) => console.error('ideas load', e));
+      });
+    };
 
-    return db.onChange(STORE, load);
+    await load();
+    if (!disposed && ctx.params?.add === '1') {
+      addTimer = setTimeout(() => { addTimer = null; if (!disposed && input.isConnected) input.focus(); }, 150);
+    }
+
+    const off = db.onChange(STORE, scheduleLoad);
+    return () => {
+      disposed = true;
+      loadGen++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      if (addTimer) { clearTimeout(addTimer); addTimer = null; }
+      off();
+    };
   },
 
   quickActions: [{ label: 'Idea', icon: 'bulb', run: async (ctx) => ctx.nav('mind/ideas?add=1') }],
 
   async todayCard(ctx) {
-    const rows = await allIdeas(ctx.db);
-    const active = rows.filter(isActive);
-    if (!rows.length) {
+    const raw = await ctx.db.all(STORE);
+    let total = 0, activeCount = 0, starredCount = 0;
+    let bestStarred = null, bestActive = null;
+    const isNewer = (a, b) => !b || a.date > b.date || (a.date === b.date && (a.createdAt || 0) > (b.createdAt || 0));
+    for (const item of raw) {
+      if (!item) continue;
+      total++;
+      const status = STATUS[item.status] ? item.status : 'new';
+      if (status !== 'new' && status !== 'exploring') continue;
+      activeCount++;
+      const r = norm(item);
+      if (r.starred) { starredCount++; if (isNewer(r, bestStarred)) bestStarred = r; }
+      if (isNewer(r, bestActive)) bestActive = r;
+    }
+    if (!total) {
       return h('div.card.tappable', { onclick: () => ctx.nav('mind/ideas?add=1') },
         h('div.row', icon('bulb', 26), h('div.grow', h('h3', 'Got an idea?'), h('div.small.muted', 'Write it down before it fades')), icon('chevron')));
     }
-    const starred = active.filter((r) => r.starred);
-    const pick = starred[0] || active[0];
+    const pick = bestStarred || bestActive;
     return h('div.card.tappable', { onclick: () => ctx.nav('mind/ideas') },
       h('div.card-title', h('h3', 'Ideas'), h('span.link', 'Open')),
       h('div.chips.mb',
-        h('span.chip.accent', `${active.length} active`),
-        starred.length ? h('span.chip.warn', `★ ${starred.length}`) : null,
-        h('span.chip', `${rows.length} total`)),
+        h('span.chip.accent', `${activeCount} active`),
+        starredCount ? h('span.chip.warn', `★ ${starredCount}`) : null,
+        h('span.chip', `${total} total`)),
       pick
-        ? h('p.small', { style: { margin: 0 } }, h('span.muted', starred.length ? 'Starred: ' : 'Latest: '), snippet(pick.title, 90))
+        ? h('p.small', { style: { margin: 0 } }, h('span.muted', starredCount ? 'Starred: ' : 'Latest: '), snippet(pick.title, 90))
         : h('p.small.muted', { style: { margin: 0 } }, 'Inbox is clear. Capture the next one.'));
   },
 
@@ -281,7 +326,7 @@ export default {
     const topTags = Object.entries(tagCount).sort((a, b) => b[1] - a[1]).slice(0, 8);
     if (topTags.length) lines.push('- Top tags: ' + topTags.map(([t, c]) => `${t} (${c})`).join(', '));
     // "untouched" = not edited, starred or re-statused (updatedAt), not merely captured long ago
-    const touched = (r) => (r.updatedAt ? dates.key(new Date(r.updatedAt)) : r.date);
+    const touched = (r) => (typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? dates.key(new Date(r.updatedAt)) : r.date);
     const stale = all.filter((r) => isActive(r) && dates.daysBetween(touched(r), today) >= 30);
     if (stale.length) lines.push(`- ${stale.length} active idea(s) untouched for 30+ days — candidates to start, park or drop.`);
 

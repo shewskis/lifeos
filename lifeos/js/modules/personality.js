@@ -208,6 +208,13 @@ function compare(from, to, group) {
   return out;
 }
 
+// ---------- full-screen sheets ----------
+// While the test or quiz sheet covers the page, every answer is a db write that used to rebuild the whole page (and
+// recompute every score) behind the sheet — the main cause of lag while answering. The page now waits and redraws
+// once when the sheet closes.
+let overlayOpen = 0;
+function overlayDone() { overlayOpen = Math.max(0, overlayOpen - 1); if (!overlayOpen) window.dispatchEvent(new Event('pers:portrait')); }
+
 // ---------- state ----------
 async function loadState(ctx) {
   const { db } = ctx;
@@ -717,7 +724,8 @@ async function openTest(ctx) {
     if (/^[1-5]$/.test(e.key)) { e.preventDefault(); pick(Number(e.key)); }
     else if (e.key === 'ArrowLeft' || e.key === 'Backspace') { e.preventDefault(); back(); }
   };
-  const s = sheet({ title: st.last ? 'Retake the test' : 'Personality test', full: true, content: body, onClose: () => { closed = true; document.removeEventListener('keydown', onKey); } });
+  const s = sheet({ title: st.last ? 'Retake the test' : 'Personality test', full: true, content: body, onClose: () => { closed = true; document.removeEventListener('keydown', onKey); overlayDone(); } });
+  overlayOpen++;
   document.addEventListener('keydown', onKey);
 
   function draw() {
@@ -877,7 +885,8 @@ async function openQuiz(ctx, { more = false, twinOnly = false } = {}) {
     if (/^[1-5]$/.test(e.key)) { e.preventDefault(); answerItem(ITEM.get(stp.id), Number(e.key)); }
   };
   const title = twinOnly ? 'A question from your coach' : more ? 'More statements' : 'Today’s quiz';
-  const s = sheet({ title, full: true, content: body, onClose: () => { closed = true; ctl.abort(); document.removeEventListener('keydown', onKey); } });
+  const s = sheet({ title, full: true, content: body, onClose: () => { closed = true; ctl.abort(); document.removeEventListener('keydown', onKey); overlayDone(); } });
+  overlayOpen++;
   document.addEventListener('keydown', onKey);
 
   // Today's open question is kept on the day record. The built-in one shows at once; the AI writes one only when asked
@@ -1491,7 +1500,7 @@ export default {
       const st = await loadState(ctx);
       if (!st.last || st.active) openTest(ctx); else openQuiz(ctx);
     }
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(() => draw(), 120); };
+    const schedule = () => { clearTimeout(timer); if (overlayOpen) return; timer = setTimeout(() => draw(), 120); }; // overlayDone() re-schedules
     const offs = [ANS, TWIN, META].map((s) => ctx.db.onChange(s, schedule));
     const onSettings = (e) => { const k = String(e.detail?.key || ''); if ((k.startsWith('personality:') && k !== 'personality:view') || k === 'ai:apiKey' || k === 'name') schedule(); };
     window.addEventListener('settings:change', onSettings);

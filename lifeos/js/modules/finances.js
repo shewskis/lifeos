@@ -11,7 +11,8 @@ const amt = (t) => Math.abs(num(t?.amount));
 const isIncome = (t) => t?.type === 'income';
 const catOf = (t) => (t?.category && String(t.category).trim()) || 'Other';
 const noteOf = (t) => (t?.note == null ? '' : String(t.note));
-const dateOf = (t) => (typeof t?.date === 'string' && t.date.length >= 10 ? t.date.slice(0, 10) : '');
+const isDateKey = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(dates.parse(s).getTime()) && dates.key(dates.parse(s)) === s;
+const dateOf = (t) => { const s = typeof t?.date === 'string' ? t.date.slice(0, 10) : ''; return isDateKey(s) ? s : ''; };
 const money = (n) => fmt.money(num(n));
 const sum = (arr, f = amt) => arr.reduce((s, t) => s + f(t), 0);
 const round2 = (n) => Math.round(num(n) * 100) / 100;
@@ -69,7 +70,7 @@ async function openTxSheet(ctx, tx = null, preset = {}) {
     { name: 'date', label: 'Date', type: 'date' },
     { name: 'recurring', label: 'Recurring', type: 'toggle' },
   ], init);
-  f.fields.recurring.input.closest('.field').after(h('p.hint', { style: { margin: '-6px 0 0' } }, 'Mark subscriptions so the AI can spot them'));
+  f.fields.recurring.input.closest('.field')?.after(h('p.hint', { style: { margin: '-6px 0 0' } }, 'Mark subscriptions so the AI can spot them'));
 
   const sel = f.fields.category.input;
   const typeSeg = f.fields.type.input;
@@ -77,8 +78,8 @@ async function openTxSheet(ctx, tx = null, preset = {}) {
   const customRow = customInput.closest('.field');
   const syncCustom = (focus) => {
     const other = sel.value === OTHER;
-    customRow.classList.toggle('hidden', !other);
-    if (other && focus) setTimeout(() => customInput.focus(), 50);
+    customRow?.classList.toggle('hidden', !other);
+    if (other && focus) setTimeout(() => { if (customInput.isConnected) customInput.focus(); }, 50);
   };
   const setOptions = (type, selected) => {
     clear(sel);
@@ -93,7 +94,9 @@ async function openTxSheet(ctx, tx = null, preset = {}) {
   typeSeg.addEventListener('change', () => setOptions(typeSeg.value === 'income' ? 'income' : 'expense', null));
   setOptions(init.type, init.category || null);
 
+  let saving = false;
   const save = async () => {
+    if (saving) return false;
     const err = f.validate();
     if (err) { toast(err); return false; }
     const v = f.values();
@@ -107,16 +110,28 @@ async function openTxSheet(ctx, tx = null, preset = {}) {
       amount: round2(amount),
       category,
       note: String(v.note || '').trim(),
-      date: v.date || dates.today(),
+      date: isDateKey(v.date) ? v.date : dates.today(),
       recurring: !!v.recurring,
     };
-    await ctx.db.put('transactions', rec);
-    toast(isEdit ? 'Saved' : rec.type === 'income' ? `Income ${money(rec.amount)} added` : `Expense ${money(rec.amount)} added`);
-    return true;
+    saving = true;
+    try {
+      await ctx.db.put('transactions', rec);
+      toast(isEdit ? 'Saved' : rec.type === 'income' ? `Income ${money(rec.amount)} added` : `Expense ${money(rec.amount)} added`);
+      return true;
+    } catch (e) { console.error(e); toast('Could not save transaction'); return false; }
+    finally { saving = false; }
   };
 
   const actions = [];
-  if (isEdit) actions.push({ label: 'Delete', danger: true, onClick: async () => { const ok = await confirm('Delete this transaction?'); if (!ok) return false; await ctx.db.delete('transactions', tx.id); toast('Deleted'); return true; } });
+  if (isEdit) actions.push({ label: 'Delete', danger: true, onClick: async () => {
+    try {
+      const ok = await confirm('Delete this transaction?');
+      if (!ok) return false;
+      await ctx.db.delete('transactions', tx.id);
+      toast('Deleted');
+      return true;
+    } catch (e) { console.error(e); toast('Could not delete transaction'); return false; }
+  } });
   actions.push({ label: isEdit ? 'Save' : 'Add', primary: true, onClick: save });
   const s = sheet({ title: isEdit ? 'Edit transaction' : init.type === 'income' ? 'New income' : 'New expense', content: f.el, actions });
   f.focus();
@@ -128,8 +143,8 @@ async function openTxSheet(ctx, tx = null, preset = {}) {
 // Fixed-width 2-letter badge ("Fo" for Food, "HI" for Home improvement) so long category names
 // never squeeze the note column; the full category name lives in the sub line instead.
 function catBadge(cat, income) {
-  const words = String(cat).trim().split(/\s+/).filter(Boolean);
-  const initials = words.length >= 2 ? words[0][0] + words[1][0] : String(cat).slice(0, 2);
+  const words = String(cat || 'Other').trim().split(/\s+/).filter(Boolean);
+  const initials = words.length >= 2 ? words[0][0] + words[1][0] : (words[0] || '?').slice(0, 2);
   return h('span.fin-badge', { class: income ? 'in' : '', title: cat, 'aria-label': cat }, initials.toUpperCase());
 }
 
@@ -142,26 +157,38 @@ function txRow(ctx, t, { onOpen } = {}) {
     title: note || catOf(t),
     sub: subParts.length ? subParts.join(' · ') : null,
     right: h('span.amount', { class: income ? 'pos' : 'neg' }, (income ? '+' : '−') + money(amt(t))),
-    onClick: () => { onOpen?.(); openTxSheet(ctx, t); },
+    onClick: () => { onOpen?.(); openTxSheet(ctx, t).catch((e) => { console.error(e); toast('Could not open transaction'); }); },
   });
 }
 
 function openCategorySheet(ctx, cat, txs, m, budget) {
   const total = sum(txs);
-  const list = h('div.list');
-  for (const t of sortDesc(txs)) list.append(txRow(ctx, t, { onOpen: () => s.close() }));
+  const sorted = sortDesc(txs);
+  const PAGE = 50;
+  let shown = PAGE;
+  const listWrap = h('div');
+  const drawCatList = () => {
+    clear(listWrap);
+    if (!sorted.length) { listWrap.append(empty('Nothing here this month', 'Tap + to add an expense in this category', 'money')); return; }
+    const list = h('div.list');
+    for (const t of sorted.slice(0, shown)) list.append(txRow(ctx, t, { onOpen: () => s.close() }));
+    listWrap.append(list);
+    if (sorted.length > shown) {
+      listWrap.append(h('button.btn.block.ghost.mt', { type: 'button', onclick: () => { shown += PAGE; drawCatList(); } }, `Show more (${sorted.length - shown} left)`));
+    }
+  };
   const s = sheet({
     title: cat,
     content: [
       h('p.muted', `${money(total)}${budget ? ` of ${money(budget)} budget` : ''} · ${txs.length} transaction${txs.length === 1 ? '' : 's'} in ${monthLabel(m)}`),
-      txs.length ? list : empty('Nothing here this month', 'Tap + to add an expense in this category', 'money'),
+      listWrap,
     ],
-    actions: [{ label: 'Add expense', primary: true, onClick: () => { openTxSheet(ctx, null, { type: 'expense', category: cat }); } }],
+    actions: [{ label: 'Add expense', primary: true, onClick: () => { openTxSheet(ctx, null, { type: 'expense', category: cat }).catch((e) => { console.error(e); toast('Could not open form'); }); } }],
   });
+  drawCatList();
 }
 
 // ---------- AI action helpers (module-private) ----------
-const isDateKey = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && dates.key(dates.parse(s)) === s;
 function reqDate(v, name, def) {
   if (v == null || v === '') return def;
   if (!isDateKey(v)) throw new Error(`${name} must be a date in YYYY-MM-DD format`);
@@ -215,8 +242,17 @@ export default {
   async render(container, ctx) {
     let month = thisMonth();
     let query = '';
-    let allTxs = [];
+    const PAGE = 50;
+    let listLimit = PAGE;
+    let byMonth = new Map();
+    let totalCount = 0;
+    let allTxsCache = null; // loaded lazily only when searching across all months
     let budgets = [];
+    let disposed = false;
+    let drawGen = 0;
+    let searchGen = 0;
+    let rafId = 0;
+    let searchTimer = null;
 
     container.append(h('style', `
       .fin-days.columns { gap: 3px; }
@@ -232,24 +268,35 @@ export default {
     `));
 
     // Month navigation
-    const monthTitle = h('button.fin-month', { type: 'button', 'aria-label': 'Jump to current month', onclick: () => { month = thisMonth(); draw(); } });
+    const setMonth = (m) => { month = m; listLimit = PAGE; scheduleDraw(); };
+    const monthTitle = h('button.fin-month', { type: 'button', 'aria-label': 'Jump to current month', onclick: () => setMonth(thisMonth()) });
     const nav = h('div.date-nav',
-      h('button.icon-btn', { 'aria-label': 'Previous month', onclick: () => { month = shiftMonth(month, -1); draw(); } }, icon('back')),
+      h('button.icon-btn', { 'aria-label': 'Previous month', onclick: () => setMonth(shiftMonth(month, -1)) }, icon('back')),
       monthTitle,
-      h('button.icon-btn', { 'aria-label': 'Next month', onclick: () => { month = shiftMonth(month, 1); draw(); } }, icon('chevron')));
+      h('button.icon-btn', { 'aria-label': 'Next month', onclick: () => setMonth(shiftMonth(month, 1)) }, icon('chevron')));
 
     const summaryHolder = h('div');
     const catHolder = h('div');
-    const searchInput = h('input', { type: 'search', placeholder: 'Search notes & categories', 'aria-label': 'Search transactions', oninput: () => { query = searchInput.value.trim(); drawList(); } });
+    const searchInput = h('input', {
+      type: 'search', placeholder: 'Search notes & categories', 'aria-label': 'Search transactions',
+      oninput: () => {
+        query = searchInput.value.trim();
+        listLimit = PAGE;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => { searchTimer = null; if (!disposed && container.isConnected) drawList().catch((e) => console.error('finances search', e)); }, 120);
+      },
+    });
     const searchBar = h('div.search-bar', icon('search', 20), searchInput);
     const listHolder = h('div');
     const trendHolder = h('div');
     container.append(nav, summaryHolder, catHolder, h('div.section-title', 'Transactions'), searchBar, listHolder, trendHolder);
-    container.append(fab(() => openTxSheet(ctx), 'Add transaction'));
+    container.append(fab(() => openTxSheet(ctx).catch((e) => { console.error(e); toast('Could not open transaction form'); }), 'Add transaction'));
+
+    const monthTxs = (m) => byMonth.get(m) || [];
 
     const drawSummary = () => {
       clear(summaryHolder);
-      const txs = allTxs.filter((t) => inMonth(t, month));
+      const txs = monthTxs(month);
       const income = sum(txs.filter(isIncome));
       const expenses = sum(txs.filter((t) => !isIncome(t)));
       const net = income - expenses;
@@ -269,7 +316,7 @@ export default {
       if (expenses > 0) {
         const dim = dates.daysInMonth(month + '-01');
         const byDay = {};
-        for (const t of txs) if (!isIncome(t)) { const d = Number(dateOf(t).slice(8, 10)); byDay[d] = (byDay[d] || 0) + amt(t); }
+        for (const t of txs) if (!isIncome(t)) { const d = Number(dateOf(t).slice(8, 10)); if (d >= 1 && d <= dim) byDay[d] = (byDay[d] || 0) + amt(t); }
         const items = [];
         for (let d = 1; d <= dim; d++) items.push({ label: d === 1 || d % 5 === 0 ? String(d) : '', value: byDay[d] || 0, color: 'var(--expense)' });
         const chart = columns(items, { height: 90, format: money });
@@ -283,7 +330,7 @@ export default {
 
     const drawCategories = () => {
       clear(catHolder);
-      const txs = allTxs.filter((t) => inMonth(t, month) && !isIncome(t));
+      const txs = monthTxs(month).filter((t) => !isIncome(t));
       const budgetMap = {};
       for (const b of budgets) if (b?.category && num(b.monthly) > 0) budgetMap[b.category] = num(b.monthly);
       const totals = Object.fromEntries(byCategory(txs));
@@ -322,18 +369,32 @@ export default {
       catHolder.append(c);
     };
 
-    const drawList = () => {
+    const drawList = async () => {
+      const sGen = ++searchGen;
+      let txs, totalMatches = 0;
+      if (query) {
+        if (!allTxsCache) {
+          const loaded = await ctx.db.all('transactions');
+          if (disposed || sGen !== searchGen || !container.isConnected) return;
+          allTxsCache = loaded;
+        }
+        const q = query.toLowerCase();
+        const matches = sortDesc(allTxsCache.filter((t) => noteOf(t).toLowerCase().includes(q) || catOf(t).toLowerCase().includes(q)));
+        totalMatches = matches.length;
+        txs = matches.slice(0, Math.min(100, listLimit));
+      } else {
+        const sorted = sortDesc(monthTxs(month));
+        totalMatches = sorted.length;
+        txs = sorted.slice(0, listLimit);
+      }
+      if (disposed || sGen !== searchGen || !container.isConnected) return;
       clear(listHolder);
       const c = card();
-      let txs;
       if (query) {
-        const q = query.toLowerCase();
-        txs = sortDesc(allTxs.filter((t) => noteOf(t).toLowerCase().includes(q) || catOf(t).toLowerCase().includes(q))).slice(0, 100);
-        c.append(h('p.small.muted', `${txs.length} result${txs.length === 1 ? '' : 's'} across all months`));
+        c.append(h('p.small.muted', `${Math.min(100, totalMatches)} result${totalMatches === 1 ? '' : 's'} across all months`));
         if (!txs.length) { c.append(empty('No matches', 'Try a different word', 'search')); listHolder.append(c); return; }
       } else {
-        txs = sortDesc(allTxs.filter((t) => inMonth(t, month)));
-        if (!allTxs.length) { c.append(empty('No transactions yet', 'Tap + to add your first expense or income', 'money')); listHolder.append(c); return; }
+        if (!totalCount) { c.append(empty('No transactions yet', 'Tap + to add your first expense or income', 'money')); listHolder.append(c); return; }
         if (!txs.length) { c.append(empty('Nothing in ' + monthLabel(month), 'Tap + to add, or use the arrows to change month', 'money')); listHolder.append(c); return; }
       }
       const groups = groupBy(txs, dateOf);
@@ -347,6 +408,10 @@ export default {
         for (const t of rows) list.append(txRow(ctx, t));
       }
       c.append(list);
+      const cap = query ? Math.min(100, totalMatches) : totalMatches;
+      if (cap > txs.length) {
+        c.append(h('button.btn.block.ghost.mt', { type: 'button', onclick: () => { listLimit += PAGE; drawList().catch((e) => console.error('finances list', e)); } }, `Show more (${cap - txs.length} left)`));
+      }
       listHolder.append(c);
     };
 
@@ -355,7 +420,7 @@ export default {
       const months = [];
       for (let i = 5; i >= 0; i--) months.push(shiftMonth(month, -i));
       const items = months.map((m) => {
-        const txs = allTxs.filter((t) => inMonth(t, m));
+        const txs = monthTxs(m);
         const net = sum(txs.filter(isIncome)) - sum(txs.filter((t) => !isIncome(t)));
         return { label: monthShort(m), value: Math.abs(net), color: net >= 0 ? 'var(--income)' : 'var(--expense)', net };
       });
@@ -369,20 +434,58 @@ export default {
     };
 
     const draw = async () => {
-      [allTxs, budgets] = await Promise.all([ctx.db.all('transactions'), ctx.db.all('budgets')]);
+      const gen = ++drawGen;
+      const winStart = monthRange(shiftMonth(month, -5))[0];
+      const winEnd = monthRange(month)[1];
+      // Load only the 6-month window needed by summary/categories/list/trend; full history loads lazily on search.
+      const [winTxs, bRows, count] = await Promise.all([
+        ctx.db.range('transactions', winStart, winEnd + '￿'), // '￿' sorts after any suffix: also dates stored with a time suffix (old imports)
+        ctx.db.all('budgets'),
+        ctx.db.count('transactions'),
+      ]);
+      if (disposed || gen !== drawGen || !container.isConnected) return;
+      budgets = bRows;
+      totalCount = count;
+      byMonth = new Map();
+      for (const t of winTxs) {
+        const d = dateOf(t);
+        if (!d) continue;
+        const m = ym(d);
+        if (!byMonth.has(m)) byMonth.set(m, []);
+        byMonth.get(m).push(t);
+      }
       clear(monthTitle);
       monthTitle.append(h('h3', monthLabel(month)));
       if (month !== thisMonth()) monthTitle.append(h('div.small.muted', { style: { fontWeight: '500' } }, 'Tap for current month'));
       drawSummary();
       drawCategories();
-      drawList();
+      await drawList();
+      if (disposed || gen !== drawGen || !container.isConnected) return;
       drawTrend();
     };
 
+    const scheduleDraw = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) draw().catch((e) => console.error('finances draw', e));
+      });
+    };
+
     await draw();
-    const off = ctx.db.onChange(null, (store) => { if (store === 'transactions' || store === 'budgets') draw(); });
-    if (ctx.params?.add === '1') openTxSheet(ctx, null, { type: 'expense' });
-    return off;
+    const off = ctx.db.onChange(null, (store) => {
+      if (store === 'transactions') { allTxsCache = null; scheduleDraw(); }
+      else if (store === 'budgets') scheduleDraw();
+    });
+    if (ctx.params?.add === '1') openTxSheet(ctx, null, { type: 'expense' }).catch((e) => { console.error(e); toast('Could not open transaction form'); });
+    return () => {
+      disposed = true;
+      drawGen++;
+      searchGen++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      off();
+    };
   },
 
   quickActions: [
@@ -431,7 +534,7 @@ export default {
       inputs.push(inp);
       // Serialise the change/clear handlers so a clear tapped mid-save cannot race the pending put.
       let pending = Promise.resolve();
-      const queue = (fn) => { pending = pending.then(fn).catch((e) => console.error(e)); return pending; };
+      const queue = (fn) => { pending = pending.then(fn).catch((e) => { console.error(e); toast('Could not save budget'); }); return pending; };
       const clearBudget = async () => {
         if (b) { await ctx.db.delete('budgets', b.id); b = null; toast(`Budget for ${cat} cleared`); }
         inp.value = ''; updateTotal();
@@ -446,7 +549,9 @@ export default {
       const clearBtn = h('button.icon-btn', { type: 'button', 'aria-label': `Clear budget for ${cat}`, onclick: () => queue(clearBudget) }, icon('close', 18));
       rows.append(h('div.list-item', h('div.li-main', h('div.li-title', cat)), h('div.li-right', inp, clearBtn)));
     };
-    for (const cat of cats) addRow(cat, budgets.find((b) => b?.category === cat));
+    const budgetByCat = new Map();
+    for (const b of budgets) if (b?.category) budgetByCat.set(b.category, b);
+    for (const cat of cats) addRow(cat, budgetByCat.get(cat));
     updateTotal();
 
     wrap.append(
@@ -454,12 +559,14 @@ export default {
       h('div.row.between.mb', h('span.small.muted', 'Total budget'), totalEl),
       rows,
       h('button.btn.block.mt', { onclick: async () => {
-        const name = await prompt('Category name', { title: 'New budget category', placeholder: 'e.g. Pets', okLabel: 'Add' });
-        const cat = String(name || '').trim();
-        if (!cat) return;
-        if (cats.includes(cat)) { toast('That category already has a row'); return; }
-        cats.push(cat); addRow(cat, null);
-        setTimeout(() => inputs[inputs.length - 1].focus(), 100);
+        try {
+          const name = await prompt('Category name', { title: 'New budget category', placeholder: 'e.g. Pets', okLabel: 'Add' });
+          const cat = String(name || '').trim();
+          if (!cat) return;
+          if (cats.includes(cat)) { toast('That category already has a row'); return; }
+          cats.push(cat); addRow(cat, null);
+          setTimeout(() => { const last = inputs[inputs.length - 1]; if (last?.isConnected) last.focus(); }, 100);
+        } catch (e) { console.error(e); toast('Could not add category'); }
       } }, icon('plus'), 'Add category budget'));
     return wrap;
   },

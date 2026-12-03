@@ -381,7 +381,8 @@ async function renderChat(container, ctx, state, params, alive = () => true) {
   const draw = async () => {
     if (state.busy) return; // live bubbles are on screen; redraw when the reply is saved
     let rows = [];
-    try { rows = await ctx.db.all(STORE, { index: 'ts' }); } catch (e) { console.error(e); }
+    // newest 60 by the ts index (cursor), not the whole history: long chats made every redraw slower
+    try { rows = await ctx.db.latest(STORE, 60, 'ts'); } catch (e) { console.error(e); }
     if (state.busy) return; // a send() started during the read owns the chat now; its finally will redraw
     clear(chat); // clear only after the read, so the chat is never emptied while a send can slip in
     rows = rows.filter((r) => r && r.text != null).slice(-50);
@@ -445,7 +446,7 @@ async function renderChat(container, ctx, state, params, alive = () => true) {
       const images = (current.includePhotos || physique) ? await photoBlocks(ctx) : [];
       checkAbort();
       let history = [];
-      try { history = await ctx.db.all(STORE, { index: 'ts' }); } catch { history = [userRec]; }
+      try { history = await ctx.db.latest(STORE, 40, 'ts'); } catch { history = [userRec]; } // buildMessages keeps the last 20
       checkAbort();
       const messages = buildMessages(history, report, images);
       if (!messages) throw new Error('Could not build the conversation');
@@ -454,9 +455,17 @@ async function renderChat(container, ctx, state, params, alive = () => true) {
       const { tools, byName } = buildTools(ctx);
       const system = systemFor(current.autoApply);
       // Text from every round streams into one bubble.
+      // Re-parse and paint the streamed Markdown at most once per frame. Doing it on every token re-parsed the whole
+      // reply hundreds of times a second, which froze the phone on long answers.
+      let paintRaf = 0;
+      const paint = () => {
+        paintRaf = 0;
+        if (!state.stream) return; // the round already finished; the code after it paints the final text
+        aiBubble.classList.remove('typing'); aiBubble.style.display = ''; aiBubble.innerHTML = md(base + acc); scrollBottom({ smooth: false });
+      };
       const attach = (stream) => {
         state.stream = stream;
-        stream.on('text', (delta) => { acc += delta; aiBubble.classList.remove('typing'); aiBubble.style.display = ''; aiBubble.innerHTML = md(base + acc); scrollBottom({ smooth: false }); });
+        stream.on('text', (delta) => { acc += delta; if (!paintRaf) paintRaf = requestAnimationFrame(paint); });
       };
       const reqOpts = { signal: ctl.signal };
       // After a mid-output server-side fallback, the blocks before the last `fallback` marker are a discarded partial:

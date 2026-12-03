@@ -26,7 +26,8 @@ const catOf = (v) => CATEGORIES.find((c) => c.value === v) || CATEGORIES[CATEGOR
 const num = (v, d = 0) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 const clamp01 = (x) => Math.max(0, Math.min(1, x));
 const trunc = (s, n) => { s = String(s ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
-const tsKey = (ts) => dates.key(new Date(ts));
+const isDateKey = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(dates.parse(s).getTime()) && dates.key(dates.parse(s)) === s;
+const tsKey = (ts) => (typeof ts === 'number' && Number.isFinite(ts) ? dates.key(new Date(ts)) : '');
 
 /** Fill defaults so old/partial records never break the UI. */
 function norm(g) {
@@ -34,17 +35,18 @@ function norm(g) {
   o.title = String(o.title ?? '');
   o.why = String(o.why ?? '');
   o.category = CATEGORIES.some((c) => c.value === o.category) ? o.category : 'other';
-  o.targetDate = typeof o.targetDate === 'string' ? o.targetDate : '';
+  o.targetDate = isDateKey(o.targetDate) ? o.targetDate : '';
   o.status = STATUSES.some((s) => s.value === o.status) ? o.status : 'active';
   o.milestones = Array.isArray(o.milestones)
-    ? o.milestones.filter(Boolean).map((m) => ({ id: m.id || uid(), title: String(m.title ?? ''), done: !!m.done, doneAt: m.doneAt ?? null }))
+    ? o.milestones.filter(Boolean).map((m) => ({ id: m.id || uid(), title: String(m.title ?? ''), done: !!m.done, doneAt: typeof m.doneAt === 'number' && Number.isFinite(m.doneAt) ? m.doneAt : null }))
     : [];
   const m = o.metric;
-  o.metric = m && typeof m === 'object' && Number.isFinite(Number(m.target))
+  o.metric = m && typeof m === 'object' && m.target !== null && m.target !== '' && Number.isFinite(Number(m.target))
     ? { name: String(m.name || 'Progress'), start: num(m.start, 0), target: Number(m.target), current: num(m.current, num(m.start, 0)), unit: String(m.unit ?? '') }
     : null;
-  o.completedAt = o.completedAt ?? null;
-  o.lastProgressAt = o.lastProgressAt ?? o.updatedAt ?? o.createdAt ?? null;
+  o.completedAt = typeof o.completedAt === 'number' && Number.isFinite(o.completedAt) ? o.completedAt : null;
+  const lp = o.lastProgressAt ?? o.updatedAt ?? o.createdAt ?? null;
+  o.lastProgressAt = typeof lp === 'number' && Number.isFinite(lp) ? lp : null;
   return o;
 }
 
@@ -93,6 +95,12 @@ async function loadTasks(db) {
   try { return (await db.all(TASKS)).filter(Boolean); } catch { return []; }
 }
 const openTasksFor = (tasks, goalId) => tasks.filter((t) => t.goalId === goalId && !t.done);
+/** One-pass Map<goalId, openTaskCount> to avoid scanning all tasks for every goal card. */
+function openTaskCounts(tasks) {
+  const m = new Map();
+  for (const t of tasks || []) if (t && t.goalId && !t.done) m.set(t.goalId, (m.get(t.goalId) || 0) + 1);
+  return m;
+}
 
 // ---------- persistence ----------
 /** Re-read the goal so a mutation starts from the newest record, not the snapshot the sheet was drawn from. */
@@ -124,7 +132,10 @@ const saveGoal = (ctx, g, patch, progressed = true) => mutateGoal(ctx, g, patch,
 
 async function markDone(ctx, g) {
   await saveGoal(ctx, g, { status: 'done', completedAt: Date.now() });
-  toast('Goal completed', { ms: 5000, action: 'Undo', onAction: () => saveGoal(ctx, g, { status: 'active', completedAt: null }, false) });
+  toast('Goal completed', {
+    ms: 5000, action: 'Undo',
+    onAction: () => saveGoal(ctx, g, { status: 'active', completedAt: null }, false).catch((e) => { console.error(e); toast('Could not undo'); }),
+  });
 }
 
 // ---------- add / edit form ----------
@@ -185,21 +196,26 @@ async function openGoalForm(ctx, { goal = null, prefill = {} } = {}) {
       fields: goalFields(editing),
       values,
       saveLabel: editing ? 'Save' : 'Add goal',
-      onDelete: editing ? async () => { await ctx.db.delete(STORE, goal.id); toast('Goal deleted'); } : undefined,
+      onDelete: editing ? async () => {
+        try { await ctx.db.delete(STORE, goal.id); toast('Goal deleted'); }
+        catch (e) { console.error(e); toast('Could not delete goal'); }
+      } : undefined,
     });
     if (!vals) return null;
     const r = fromFormValues(vals, goal);
     if (r.error) { toast(r.error); values = vals; continue; }
     const now = Date.now();
-    let saved;
-    if (editing) {
-      const metricMoved = JSON.stringify(r.data.metric) !== JSON.stringify(goal.metric);
-      saved = await mutateGoal(ctx, goal, (cur) => ({ ...r.data, lastProgressAt: metricMoved ? now : cur.lastProgressAt }), false);
-    } else {
-      saved = await ctx.db.put(STORE, { ...r.data, status: 'active', milestones: [], completedAt: null, lastProgressAt: now });
-    }
-    toast(editing ? 'Goal updated' : 'Goal added');
-    return saved;
+    try {
+      let saved;
+      if (editing) {
+        const metricMoved = JSON.stringify(r.data.metric) !== JSON.stringify(goal.metric);
+        saved = await mutateGoal(ctx, goal, (cur) => ({ ...r.data, lastProgressAt: metricMoved ? now : cur.lastProgressAt }), false);
+      } else {
+        saved = await ctx.db.put(STORE, { ...r.data, status: 'active', milestones: [], completedAt: null, lastProgressAt: now });
+      }
+      toast(editing ? 'Goal updated' : 'Goal added');
+      return saved;
+    } catch (e) { console.error(e); toast('Could not save goal'); return null; }
   }
 }
 
@@ -222,17 +238,24 @@ async function toggleMilestone(ctx, g, id) {
   const saved = norm(await mutateGoal(ctx, g, (cur) => ({ milestones: cur.milestones.map((m) => (m.id === id ? { ...m, done: !m.done, doneAt: !m.done ? Date.now() : null } : m)) })));
   const ms = saved.milestones;
   const all = ms.length && ms.every((m) => m.done);
-  if (all && !saved.metric && saved.status === 'active') toast('All milestones done!', { ms: 5000, action: 'Mark goal done', onAction: () => markDone(ctx, saved) });
+  if (all && !saved.metric && saved.status === 'active') {
+    toast('All milestones done!', { ms: 5000, action: 'Mark goal done', onAction: () => markDone(ctx, saved).catch((e) => { console.error(e); toast('Could not update goal'); }) });
+  }
 }
 async function editMilestone(ctx, g, m) {
   const vals = await formSheet({
     title: 'Edit milestone',
     fields: [{ name: 'title', label: 'Milestone', type: 'text', required: true, autofocus: true }, { name: 'done', label: 'Done', type: 'toggle' }],
     values: { title: m.title, done: m.done },
-    onDelete: async () => { await mutateGoal(ctx, g, (cur) => ({ milestones: cur.milestones.filter((x) => x.id !== m.id) })); toast('Milestone removed'); },
+    onDelete: async () => {
+      try { await mutateGoal(ctx, g, (cur) => ({ milestones: cur.milestones.filter((x) => x.id !== m.id) })); toast('Milestone removed'); }
+      catch (e) { console.error(e); toast('Could not remove milestone'); }
+    },
   });
   if (!vals) return;
-  await mutateGoal(ctx, g, (cur) => ({ milestones: cur.milestones.map((x) => (x.id === m.id ? { ...x, title: vals.title.trim(), done: !!vals.done, doneAt: vals.done ? (x.doneAt || Date.now()) : null } : x)) }));
+  try {
+    await mutateGoal(ctx, g, (cur) => ({ milestones: cur.milestones.map((x) => (x.id === m.id ? { ...x, title: vals.title.trim(), done: !!vals.done, doneAt: vals.done ? (x.doneAt || Date.now()) : null } : x)) }));
+  } catch (e) { console.error(e); toast('Could not save milestone'); }
 }
 
 /** Quick numeric entry: number keyboard on Android, old value pre-selected so typing replaces it. Resolves with a finite number or null. */
@@ -254,19 +277,23 @@ function promptNumber(message, { title = '', value = '', placeholder = '0', okLa
       onClose: () => finish(null),
       actions: [{ label: 'Cancel', onClick: () => finish(null) }, { label: okLabel, primary: true, onClick: () => submit() }],
     });
-    input.addEventListener('focus', () => setTimeout(() => { try { input.select(); } catch {} }, 0));
+    input.addEventListener('focus', () => setTimeout(() => { if (input.isConnected) try { input.select(); } catch {} }, 0));
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (submit()) s.close(); } });
-    setTimeout(() => input.focus(), 250);
+    setTimeout(() => { if (input.isConnected) input.focus(); }, 250);
   });
 }
 
 async function updateMetric(ctx, g) {
   const m = g.metric;
+  if (!m) return;
   const n = await promptNumber(`Current ${m.name.toLowerCase()}${m.unit ? ` (${m.unit})` : ''}`, { title: 'Update progress', value: m.current, okLabel: 'Update' });
   if (n == null) return;
-  const next = norm(await mutateGoal(ctx, g, (cur) => (cur.metric ? { metric: { ...cur.metric, current: n } } : null)));
-  if (next.metric && progress(next) >= 1 && next.status === 'active') toast('Target reached!', { ms: 5000, action: 'Mark done', onAction: () => markDone(ctx, next) });
-  else toast('Progress updated');
+  try {
+    const next = norm(await mutateGoal(ctx, g, (cur) => (cur.metric ? { metric: { ...cur.metric, current: n } } : null)));
+    if (next.metric && progress(next) >= 1 && next.status === 'active') {
+      toast('Target reached!', { ms: 5000, action: 'Mark done', onAction: () => markDone(ctx, next).catch((e) => { console.error(e); toast('Could not update goal'); }) });
+    } else toast('Progress updated');
+  } catch (e) { console.error(e); toast('Could not update progress'); }
 }
 
 async function addTaskForGoal(ctx, g) {
@@ -283,7 +310,7 @@ async function addTaskForGoal(ctx, g) {
 function openDetail(ctx, goalId, registry) {
   if (registry.has(goalId)) return; // a fast double-tap must not stack two sheets for the same goal
   const offs = [];
-  const state = { focusMilestone: false, current: null };
+  const state = { focusMilestone: false, current: null, focusTimer: null };
   // The milestone input is created once per sheet (not in buildDetail) so a half-typed milestone survives redraws.
   state.msInput = h('input.input', { type: 'text', placeholder: 'Add a milestone…', enterkeyhint: 'done' });
   state.submitMs = async () => {
@@ -296,24 +323,40 @@ function openDetail(ctx, goalId, registry) {
     if (!ok) { state.msInput.value = title; state.focusMilestone = false; toast('Could not add milestone'); }
   };
   state.msInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); state.submitMs(); } });
-  let seq = 0;
-  const s = sheet({ title: '', full: true, onClose: () => { offs.forEach((f) => f()); registry.delete(goalId); } });
+  let seq = 0, closed = false, rafId = 0;
+  const s = sheet({
+    title: '', full: true,
+    onClose: () => {
+      closed = true; seq++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (state.focusTimer) { clearTimeout(state.focusTimer); state.focusTimer = null; }
+      offs.forEach((f) => f());
+      registry.delete(goalId);
+    },
+  });
   registry.set(goalId, s);
   const redraw = async () => {
     const my = ++seq;
     const raw = await ctx.db.get(STORE, goalId);
-    if (my !== seq) return;
+    if (closed || my !== seq) return;
     if (!raw) { s.close(); return; }
     const g = norm(raw);
     const tasks = await loadTasks(ctx.db);
-    if (my !== seq) return;
+    if (closed || my !== seq || !s.body.isConnected) return;
     state.current = g;
     const titleEl = s.el.querySelector('.sheet-title'); if (titleEl) titleEl.textContent = g.title;
     clear(s.body);
     s.body.append(...buildDetail(ctx, g, tasks, s, state));
   };
-  offs.push(ctx.db.onChange(STORE, redraw), ctx.db.onChange(TASKS, redraw));
-  redraw();
+  const scheduleRedraw = () => {
+    if (closed || rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      if (!closed) redraw().catch((e) => console.error('goals detail draw', e));
+    });
+  };
+  offs.push(ctx.db.onChange(STORE, scheduleRedraw), ctx.db.onChange(TASKS, scheduleRedraw));
+  redraw().catch((e) => console.error('goals detail draw', e));
 }
 
 function barStyle(pct) {
@@ -350,7 +393,7 @@ function buildDetail(ctx, g, tasks, s, state) {
       stat('Start', fmt.num(m.start, 2), m.unit || null),
       stat('Current', fmt.num(m.current, 2), m.unit || null),
       stat('Target', fmt.num(m.target, 2), m.unit || null)));
-    nodes.push(h('button.btn.block.primary', { onclick: () => updateMetric(ctx, g) }, icon('refresh', 20), 'Update current value'));
+    nodes.push(h('button.btn.block.primary', { onclick: () => updateMetric(ctx, g).catch((e) => { console.error(e); toast('Could not update progress'); }) }, icon('refresh', 20), 'Update current value'));
   }
 
   // milestones
@@ -363,14 +406,18 @@ function buildDetail(ctx, g, tasks, s, state) {
       sub: m.done && m.doneAt ? `Done ${dates.label(tsKey(m.doneAt))}` : null,
       done: m.done,
       leading: h('span.checkbox', { class: m.done ? 'checked' : '' }, icon('check')),
-      right: h('button.icon-btn', { 'aria-label': 'Edit milestone', onclick: (e) => { e.stopPropagation(); editMilestone(ctx, g, m); } }, icon('edit', 20)),
-      onClick: () => toggleMilestone(ctx, g, m.id),
+      right: h('button.icon-btn', { 'aria-label': 'Edit milestone', onclick: (e) => { e.stopPropagation(); editMilestone(ctx, g, m).catch((err) => { console.error(err); toast('Could not open milestone'); }); } }, icon('edit', 20)),
+      onClick: () => toggleMilestone(ctx, g, m.id).catch((err) => { console.error(err); toast('Could not update milestone'); }),
     }));
   }
   nodes.push(list);
   // Re-attach the sheet's persistent milestone input (see openDetail) so its text is kept across redraws.
   nodes.push(h('div.row', { style: { marginTop: '8px' } }, h('div.grow', state.msInput), h('button.btn', { onclick: state.submitMs }, icon('plus', 20), 'Add')));
-  if (state.focusMilestone) { state.focusMilestone = false; setTimeout(() => state.msInput.focus(), 50); }
+  if (state.focusMilestone) {
+    state.focusMilestone = false;
+    if (state.focusTimer) clearTimeout(state.focusTimer);
+    state.focusTimer = setTimeout(() => { state.focusTimer = null; if (state.msInput.isConnected) state.msInput.focus(); }, 50);
+  }
 
   // tasks
   nodes.push(h('div.section-title', `Open tasks · ${open.length}`));
@@ -379,7 +426,7 @@ function buildDetail(ctx, g, tasks, s, state) {
     for (const t of open.slice(0, 5)) {
       tl.append(listItem({
         title: String(t.title || 'Untitled task'),
-        sub: t.date ? dates.label(t.date) : null,
+        sub: isDateKey(t.date) ? dates.label(t.date) : null,
         leading: h('span.priority-dot', { class: t.priority === 'high' ? 'p-high' : t.priority === 'low' ? 'p-low' : 'p-med' }),
         right: icon('chevron', 18),
         onClick: () => { s.close(); ctx.nav('plan/tasks'); },
@@ -388,25 +435,27 @@ function buildDetail(ctx, g, tasks, s, state) {
     if (open.length > 5) tl.append(h('p.small.muted', { style: { padding: '8px 0 0' } }, `+${open.length - 5} more in Tasks`));
     nodes.push(tl);
   } else nodes.push(h('p.small.muted', 'No open tasks linked to this goal yet.'));
-  nodes.push(h('button.btn.block', { onclick: () => addTaskForGoal(ctx, g) }, icon('task', 20), 'Add task for this goal'));
+  nodes.push(h('button.btn.block', { onclick: () => addTaskForGoal(ctx, g).catch((e) => { console.error(e); toast('Could not add task'); }) }, icon('task', 20), 'Add task for this goal'));
 
   // actions
   nodes.push(h('div.divider'));
   const isDone = g.status === 'done';
   nodes.push(h('div.grid-2',
-    h('button.btn', { onclick: () => openGoalForm(ctx, { goal: g }) }, icon('edit', 20), 'Edit'),
+    h('button.btn', { onclick: () => openGoalForm(ctx, { goal: g }).catch((e) => { console.error(e); toast('Could not open goal form'); }) }, icon('edit', 20), 'Edit'),
     isDone
-      ? h('button.btn', { onclick: () => saveGoal(ctx, g, { status: 'active', completedAt: null }) }, icon('refresh', 20), 'Reopen')
-      : h('button.btn', { onclick: () => saveGoal(ctx, g, { status: g.status === 'paused' ? 'active' : 'paused' }) }, icon(g.status === 'paused' ? 'arrowUp' : 'moon', 20), g.status === 'paused' ? 'Resume' : 'Pause'),
+      ? h('button.btn', { onclick: () => saveGoal(ctx, g, { status: 'active', completedAt: null }).catch((e) => { console.error(e); toast('Could not reopen goal'); }) }, icon('refresh', 20), 'Reopen')
+      : h('button.btn', { onclick: () => saveGoal(ctx, g, { status: g.status === 'paused' ? 'active' : 'paused' }).catch((e) => { console.error(e); toast('Could not update goal'); }) }, icon(g.status === 'paused' ? 'arrowUp' : 'moon', 20), g.status === 'paused' ? 'Resume' : 'Pause'),
     isDone
       ? h('span')
-      : h('button.btn.primary', { onclick: async () => { await markDone(ctx, g); s.close(); } }, icon('check', 20), 'Mark done'),
+      : h('button.btn.primary', { onclick: async () => { try { await markDone(ctx, g); s.close(); } catch (e) { console.error(e); toast('Could not complete goal'); } } }, icon('check', 20), 'Mark done'),
     h('button.btn.danger', {
       onclick: async () => {
-        if (!(await confirm(`Delete “${trunc(g.title, 40)}” and its milestones? Linked tasks stay in Tasks.`))) return;
-        await ctx.db.delete(STORE, g.id);
-        s.close();
-        toast('Goal deleted');
+        try {
+          if (!(await confirm(`Delete “${trunc(g.title, 40)}” and its milestones? Linked tasks stay in Tasks.`))) return;
+          await ctx.db.delete(STORE, g.id);
+          s.close();
+          toast('Goal deleted');
+        } catch (e) { console.error(e); toast('Could not delete goal'); }
       },
     }, icon('trash', 20), 'Delete')));
   nodes.push(h('div', { style: { height: '12px' } }));
@@ -414,11 +463,11 @@ function buildDetail(ctx, g, tasks, s, state) {
 }
 
 // ---------- list screen ----------
-function goalCard(ctx, g, tasks, registry) {
+function goalCard(ctx, g, openCounts, registry) {
   const cat = catOf(g.category);
   const dl = deadline(g);
   const pct = pctOf(g);
-  const open = openTasksFor(tasks, g.id).length;
+  const open = openCounts.get(g.id) || 0;
   return h('div.card.tappable', { onclick: () => openDetail(ctx, g.id, registry) },
     h('div.row.between', { style: { marginBottom: '8px' } },
       h('div.row', { style: { gap: '6px' } }, h('span.chip', { class: cat.chip }, cat.label), isStale(g) ? h('span.chip.bad', 'Stale') : null),
@@ -437,7 +486,7 @@ function emptyFor(ctx, filter, total) {
     return h('div',
       empty('No goals yet', 'A goal is a big outcome you can break into milestones or measure with a number. Tap + or start from a template.', 'goal'),
       h('div.chips', { style: { justifyContent: 'center' } },
-        templates(ctx).map((t) => h('button.chip.accent', { style: { padding: '9px 14px', fontSize: '13px' }, onclick: () => openGoalForm(ctx, { prefill: t.values }) }, t.label))));
+        templates(ctx).map((t) => h('button.chip.accent', { style: { padding: '9px 14px', fontSize: '13px' }, onclick: () => openGoalForm(ctx, { prefill: t.values }).catch((e) => { console.error(e); toast('Could not open goal form'); }) }, t.label))));
   }
   if (filter === 'active') return empty('No active goals', 'Resume a paused goal or tap + to add a new one.', 'goal');
   if (filter === 'paused') return empty('Nothing paused', 'Goals you pause will wait here until you resume them.', 'moon');
@@ -482,18 +531,18 @@ function aiMilestone(g, ref) {
   if (found.length > 1) throw new Error(`"${key}" matches ${found.length} milestones (${found.slice(0, 5).map((m) => `${m.id} "${trunc(m.title, 30)}"`).join(', ')}) — give the milestone id`);
   return found[0];
 }
-function aiLine(g, tasks) {
+function aiLine(g, taskCounts) {
   const dl = deadline(g);
   const parts = [`${g.id} · "${trunc(g.title, 60)}" [${g.category}] ${g.status} · ${pctOf(g)}%`, dl.text + (g.targetDate ? ` (${g.targetDate})` : '')];
   if (g.metric) parts.push(`${g.metric.name} ${metricText(g.metric)}`);
   if (g.milestones.length) parts.push(`milestones ${milestonesDone(g)}/${g.milestones.length}`);
-  const open = openTasksFor(tasks || [], g.id).length;
+  const open = taskCounts instanceof Map ? (taskCounts.get(g.id) || 0) : openTasksFor(taskCounts || [], g.id).length;
   if (open) parts.push(`${open} open task${open === 1 ? '' : 's'}`);
   if (isStale(g)) parts.push(`STALE ${daysSinceProgress(g)}d`);
   return parts.join(' · ');
 }
-function aiDetail(g, tasks) {
-  const L = [aiLine(g, tasks)];
+function aiDetail(g, taskCounts) {
+  const L = [aiLine(g, taskCounts)];
   if (g.why) L.push(`  why: ${trunc(g.why, 200)}`);
   if (g.completedAt) L.push(`  completed ${tsKey(g.completedAt)}`);
   if (g.milestones.length) {
@@ -526,27 +575,30 @@ export default {
   async render(container, ctx) {
     let filter = ctx.settings.get('goals:filter', 'active');
     if (!STATUSES.some((s) => s.value === filter)) filter = 'active';
+    const PAGE = 50;
+    let listLimit = PAGE;
     const openSheets = new Map(); // goalId -> detail sheet
     const head = h('div.mb');
     const listEl = h('div');
     // The category segment has 6 options, too wide for a 343px sheet: wrap it into two rows of three so every
     // option (and the active one) stays visible, instead of a hidden-scrollbar horizontal scroll.
     const style = h('style', '.sheet .form .segmented{flex-wrap:wrap}.sheet .form .segmented .seg{flex:1 1 30%}');
-    container.append(style, head, listEl, fab(() => openGoalForm(ctx), 'Add goal'));
+    container.append(style, head, listEl, fab(() => openGoalForm(ctx).catch((e) => { console.error(e); toast('Could not open goal form'); }), 'Add goal'));
 
-    let seq = 0;
+    let seq = 0, disposed = false, rafId = 0;
     const draw = async () => {
       const my = ++seq;
       const [raw, tasks] = await Promise.all([ctx.db.all(STORE), loadTasks(ctx.db)]);
-      if (my !== seq) return;
-      const all = raw.map(norm);
+      if (disposed || my !== seq || !container.isConnected) return;
+      const all = raw.filter(Boolean).map(norm);
+      const openCounts = openTaskCounts(tasks);
       const counts = { active: 0, paused: 0, done: 0 };
       for (const g of all) counts[g.status]++;
       clear(head);
       head.append(segmented(
         STATUSES.map((st) => ({ value: st.value, label: counts[st.value] ? `${st.label} · ${counts[st.value]}` : st.label })),
         filter,
-        (v) => { filter = v; ctx.settings.set('goals:filter', v); draw(); }));
+        (v) => { filter = v; listLimit = PAGE; ctx.settings.set('goals:filter', v); scheduleDraw(); }));
       const rows = sortGoals(all.filter((g) => g.status === filter), filter);
       clear(listEl);
       if (!rows.length) { listEl.append(emptyFor(ctx, filter, all.length)); return; }
@@ -554,12 +606,29 @@ export default {
         const stale = rows.filter(isStale).length;
         if (stale) listEl.append(h('div.notice.mb', `${stale} goal${stale === 1 ? '' : 's'} had no progress for ${STALE_DAYS}+ days. Tap one and move something.`));
       }
-      for (const g of rows) listEl.append(goalCard(ctx, g, tasks, openSheets));
+      const shown = rows.slice(0, listLimit);
+      for (const g of shown) listEl.append(goalCard(ctx, g, openCounts, openSheets));
+      if (rows.length > shown.length) {
+        listEl.append(h('button.btn.block.ghost', { type: 'button', onclick: () => { listLimit += PAGE; scheduleDraw(); } }, `Show more (${rows.length - shown.length} left)`));
+      }
+    };
+    const scheduleDraw = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) draw().catch((e) => console.error('goals draw', e));
+      });
     };
     await draw();
-    const offs = [ctx.db.onChange(STORE, draw), ctx.db.onChange(TASKS, draw)];
-    if (ctx.params?.add === '1') openGoalForm(ctx);
-    return () => { offs.forEach((f) => f()); for (const s of [...openSheets.values()]) { try { s.close(); } catch {} } };
+    const offs = [ctx.db.onChange(STORE, scheduleDraw), ctx.db.onChange(TASKS, scheduleDraw)];
+    if (ctx.params?.add === '1') openGoalForm(ctx).catch((e) => { console.error(e); toast('Could not open goal form'); });
+    return () => {
+      disposed = true;
+      seq++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      offs.forEach((f) => f());
+      for (const s of [...openSheets.values()]) { try { s.close(); } catch {} }
+    };
   },
 
   quickActions: [],
@@ -590,7 +659,9 @@ export default {
     const done = sortGoals(all.filter((g) => g.status === 'done'), 'done');
     const recentDone = done.filter((g) => g.completedAt && tsKey(g.completedAt) >= from);
     const stale = active.filter(isStale);
-    const openLinked = tasks.filter((t) => t.goalId && !t.done && all.some((g) => g.id === t.goalId)).length;
+    const openCounts = openTaskCounts(tasks);
+    const goalIds = new Set(all.map((g) => g.id));
+    const openLinked = tasks.filter((t) => t.goalId && !t.done && goalIds.has(t.goalId)).length;
 
     const line = (g) => {
       const parts = [`**${trunc(g.title, 80)}** [${g.category}]`, `${pctOf(g)}%`];
@@ -601,7 +672,7 @@ export default {
         parts.push(`milestones ${milestonesDone(g)}/${g.milestones.length}${next ? `, next: "${trunc(next.title, 80)}"` : ''}`);
       }
       if (g.metric) parts.push(`${g.metric.name}: ${fmt.num(g.metric.current, 2)}${g.metric.unit ? ' ' + g.metric.unit : ''} (start ${fmt.num(g.metric.start, 2)}, target ${fmt.num(g.metric.target, 2)})`);
-      const open = openTasksFor(tasks, g.id).length;
+      const open = openCounts.get(g.id) || 0;
       parts.push(`${open} open task${open === 1 ? '' : 's'}`);
       if (isStale(g)) parts.push(`STALE: no progress for ${daysSinceProgress(g)} days`);
       let out = '- ' + parts.join(' · ');
@@ -666,11 +737,11 @@ export default {
       },
       write: false,
       async run(ctx, a = {}) {
-        const tasks = await loadTasks(ctx.db);
-        if (a.goal_id) return aiCap(aiDetail(await aiGoal(ctx, a.goal_id), tasks));
+        const taskCounts = openTaskCounts(await loadTasks(ctx.db));
+        if (a.goal_id) return aiCap(aiDetail(await aiGoal(ctx, a.goal_id), taskCounts));
         const status = a.status || 'active';
         if (!LIST_FILTERS.includes(status)) throw new Error(`status must be one of: ${LIST_FILTERS.join(', ')}`);
-        let all = (await ctx.db.all(STORE)).map(norm);
+        let all = (await ctx.db.all(STORE)).filter(Boolean).map(norm);
         const q = String(a.query ?? '').trim().toLowerCase();
         if (q) all = all.filter((g) => g.title.toLowerCase().includes(q) || g.why.toLowerCase().includes(q));
         const rows = status === 'all'
@@ -683,7 +754,7 @@ export default {
         let len = L[0].length, shown = 0;
         for (const g of rows) {
           if (shown >= max) break;
-          const row = a.detail ? aiDetail(g, tasks) : aiLine(g, tasks);
+          const row = a.detail ? aiDetail(g, taskCounts) : aiLine(g, taskCounts);
           if (shown && len + row.length + 1 > 1380) break;
           L.push(row); len += row.length + 1; shown++;
         }

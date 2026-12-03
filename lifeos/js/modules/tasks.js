@@ -8,6 +8,13 @@ const REPEATS = [{ value: 'none', label: 'Never' }, { value: 'daily', label: 'Da
 const WEEKDAYS = { sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6 };
 const DOW_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function isDateKey(s) {
+  if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
+  const d = dates.parse(s);
+  return !Number.isNaN(d.getTime()) && dates.key(d) === s;
+}
+
 // ---------- record helpers ----------
 /** Fill defaults so old/partial records never break rendering. */
 function norm(t) {
@@ -16,11 +23,11 @@ function norm(t) {
     ...t,
     title: String(t.title ?? '').trim() || 'Untitled task',
     notes: typeof t.notes === 'string' ? t.notes : '',
-    date: typeof t.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.date) ? t.date : '',
+    date: isDateKey(t.date) ? t.date : '',
     time: typeof t.time === 'string' ? t.time : '',
     priority: PRIO_ORDER[t.priority] !== undefined ? t.priority : 'med',
     done: !!t.done,
-    doneAt: typeof t.doneAt === 'number' ? t.doneAt : null,
+    doneAt: typeof t.doneAt === 'number' && Number.isFinite(t.doneAt) ? t.doneAt : null,
     goalId: t.goalId ? String(t.goalId) : '',
     repeat: REPEATS.some((r) => r.value === t.repeat) ? t.repeat : 'none',
   };
@@ -96,6 +103,7 @@ function parseQuick(raw) {
 
 // ---------- repeats ----------
 function stepDate(key, repeat) {
+  if (!isDateKey(key)) key = dates.today();
   if (repeat === 'daily') return dates.addDays(key, 1);
   if (repeat === 'weekly') return dates.addDays(key, 7);
   if (repeat === 'monthly') {
@@ -122,18 +130,9 @@ function nextOccurrence(dateKey, repeat) {
 /** Delete many ids in ONE readwrite transaction and emit a single db:change (serial db.delete would redraw N times). */
 async function deleteMany(db, ids) {
   if (!ids.length) return;
-  if (typeof db._tx === 'function' && typeof db._emit === 'function') {
-    const st = db._tx(STORE, 'readwrite');
-    for (const id of ids) st.delete(id);
-    await new Promise((res, rej) => {
-      st.transaction.oncomplete = res;
-      st.transaction.onerror = () => rej(st.transaction.error);
-      st.transaction.onabort = () => rej(st.transaction.error);
-    });
-    db._emit(STORE);
-  } else {
-    for (const id of ids) await db.delete(STORE, id); // fallback if the wrapper internals ever change
-  }
+  // db.deleteMany reconnects first if the page was frozen; the old direct _tx() call failed after a resume
+  if (typeof db.deleteMany === 'function') return db.deleteMany(STORE, ids);
+  for (const id of ids) await db.delete(STORE, id);
 }
 
 function buzz(ms = 12) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch { /* ignore */ } }
@@ -149,11 +148,22 @@ async function toggleDone(ctx, t) {
     const created = await ctx.db.put(STORE, { ...rest, done: false, doneAt: null, date: next });
     toast(`Done · next ${dates.label(next)}`, {
       action: 'Undo',
-      onAction: async () => { await ctx.db.delete(STORE, created.id); await ctx.db.put(STORE, { ...t, done: false, doneAt: null }); },
+      onAction: async () => {
+        try { await ctx.db.delete(STORE, created.id); await ctx.db.put(STORE, { ...t, done: false, doneAt: null }); }
+        catch (e) { console.error(e); toast('Could not undo'); }
+      },
     });
+    return norm(created);
   } else if (done) {
-    toast('Done', { action: 'Undo', onAction: () => ctx.db.put(STORE, { ...t, done: false, doneAt: null }) });
+    toast('Done', {
+      action: 'Undo',
+      onAction: async () => {
+        try { await ctx.db.put(STORE, { ...t, done: false, doneAt: null }); }
+        catch (e) { console.error(e); toast('Could not undo'); }
+      },
+    });
   }
+  return null;
 }
 
 async function cyclePriority(ctx, t) {
@@ -188,7 +198,10 @@ async function openSheet(ctx, existing, preset = {}) {
     fields,
     values: cur,
     saveLabel: existing ? 'Save' : 'Add task',
-    onDelete: existing ? async () => { await ctx.db.delete(STORE, existing.id); toast('Task deleted'); } : undefined,
+    onDelete: existing ? async () => {
+      try { await ctx.db.delete(STORE, existing.id); toast('Task deleted'); }
+      catch (e) { console.error(e); toast('Could not delete task'); }
+    } : undefined,
     extraTop: extra,
   });
   if (!vals) return null;
@@ -196,16 +209,18 @@ async function openSheet(ctx, existing, preset = {}) {
     ...cur,
     title: String(vals.title ?? '').trim(),
     notes: String(vals.notes ?? ''),
-    date: vals.date || '',
+    date: isDateKey(vals.date) ? vals.date : '',
     time: vals.time || '',
     priority: PRIO_ORDER[vals.priority] !== undefined ? vals.priority : 'med',
     repeat: REPEATS.some((r) => r.value === vals.repeat) ? vals.repeat : 'none',
     goalId: vals.goalId !== undefined ? (vals.goalId || '') : cur.goalId,
   };
   if (!rec.title) { toast('Task needs a title'); return null; }
-  const saved = await ctx.db.put(STORE, rec);
-  if (!existing) toast(rec.date ? `Added for ${dates.label(rec.date)}` : 'Added to Someday');
-  return saved;
+  try {
+    const saved = await ctx.db.put(STORE, rec);
+    if (!existing) toast(rec.date ? `Added for ${dates.label(rec.date)}` : 'Added to Someday');
+    return saved;
+  } catch (e) { console.error(e); toast('Could not save task'); return null; }
 }
 
 async function quickAdd(ctx, text) {
@@ -237,7 +252,7 @@ function subLine(t, goals, { showDate = true } = {}) {
     parts.push(h('span', { class: overdue ? 'bad' : '' }, dates.label(t.date) + (t.time ? ' · ' + t.time : '') + (overdue ? ` · ${late}d late` : '')));
   } else if (showDate && t.time) parts.push(h('span', t.time));
   else if (showDate && !t.date) parts.push(h('span', 'Someday'));
-  if (t.repeat !== 'none') parts.push(h('span', icon('refresh', 12), ' ', REPEATS.find((r) => r.value === t.repeat).label));
+  if (t.repeat !== 'none') parts.push(h('span', icon('refresh', 12), ' ', REPEATS.find((r) => r.value === t.repeat)?.label || t.repeat));
   if (t.done && t.doneAt) parts.push(h('span', 'done ' + dates.ago(dates.key(new Date(t.doneAt)))));
   const g = t.goalId ? goals[t.goalId] : null;
   if (g) parts.push(h('span.chip.accent', icon('goal', 12), g.title));
@@ -263,13 +278,12 @@ function taskRow(ctx, t, goals, opts = {}) {
     sub: subLine(t, goals, opts),
     right: completeButton(ctx, t),
     done: t.done,
-    onClick: () => { if (Date.now() - lpAt < 700) return; openSheet(ctx, t).catch(console.error); },
-    onLongPress: () => { lpAt = Date.now(); if (!t.done) cyclePriority(ctx, t).catch(console.error); },
+    onClick: () => { if (Date.now() - lpAt < 700) return; openSheet(ctx, t).catch((e) => { console.error(e); toast('Could not open task'); }); },
+    onLongPress: () => { lpAt = Date.now(); if (!t.done) cyclePriority(ctx, t).catch((e) => { console.error(e); toast('Could not update priority'); }); },
   });
 }
 
 // ---------- AI assistant action helpers (module-private; see README "Actions") ----------
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const LIST_FILTERS = ['open', 'today', 'overdue', 'upcoming', 'someday', 'done', 'all'];
 const LIST_LIMIT = 20;
@@ -402,6 +416,13 @@ export default {
 
   async render(container, ctx) {
     let showCompleted = false;
+    let doneLimit = 20;
+    const sectionLimits = {};
+    const SECTION_PAGE = 50;
+    let disposed = false;
+    let drawGen = 0;
+    let rafId = 0;
+    let addTimer = null;
 
     // quick-add bar (kept out of draw() so typing is never interrupted by re-renders)
     const input = h('input', { type: 'text', placeholder: 'Add a task… try "Gym tomorrow !"', enterkeyhint: 'done', autocomplete: 'off', autocapitalize: 'sentences' });
@@ -414,19 +435,30 @@ export default {
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
     const bar = h('div.search-bar', icon('task', 20), input, h('button.icon-btn.accent', { 'aria-label': 'Add task', onclick: submit }, icon('plus', 26)));
     const listHolder = h('div');
-    container.append(bar, listHolder, fab(() => openSheet(ctx, null).catch(console.error), 'New task'));
+    container.append(bar, listHolder, fab(() => openSheet(ctx, null).catch((e) => { console.error(e); toast('Could not open task form'); }), 'New task'));
 
     const section = (label, tasks, goals, { color = '', showDate = true } = {}) => {
       if (!tasks.length) return [];
+      const lim = sectionLimits[label] || SECTION_PAGE;
+      const shown = tasks.slice(0, lim);
+      const c = card(h('div.list', shown.map((t) => taskRow(ctx, t, goals, { showDate }))));
+      if (tasks.length > shown.length) {
+        c.append(h('button.btn.sm.ghost.block.mt', {
+          type: 'button',
+          onclick: () => { sectionLimits[label] = lim + SECTION_PAGE; scheduleDraw(); },
+        }, `Show more (${tasks.length - shown.length} left)`));
+      }
       return [
         // inline colour: .section-title is declared after .bad in app.css with equal specificity, so a class would lose
         h('div.section-title', { style: color ? { color } : null }, `${label} · ${tasks.length}`),
-        card(h('div.list', tasks.map((t) => taskRow(ctx, t, goals, { showDate })))),
+        c,
       ];
     };
 
     const draw = async () => {
+      const gen = ++drawGen;
       const [all, goalList] = await Promise.all([loadTasks(ctx.db), loadGoals(ctx.db)]);
+      if (disposed || gen !== drawGen || !container.isConnected) return;
       const goals = goalMap(goalList);
       const frag = document.createDocumentFragment();
       const today = dates.today(); // recomputed per draw so sections stay correct if the app is left open past midnight
@@ -455,18 +487,23 @@ export default {
           type: 'button',
           'aria-expanded': String(showCompleted),
           style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', minHeight: '44px', width: '100%', textAlign: 'left', margin: '10px 0 0' },
-          onclick: () => { showCompleted = !showCompleted; draw().catch(console.error); },
+          onclick: () => { showCompleted = !showCompleted; scheduleDraw(); },
         }, `Completed · ${done.length}`, chev));
         if (showCompleted) {
-          const recent = done.slice(0, 20);
+          const recent = done.slice(0, doneLimit);
           frag.append(card(
             h('div.list', recent.map((t) => taskRow(ctx, t, goals))),
-            done.length > 20 ? h('p.small.muted.mt', `Showing the last 20 of ${done.length}`) : null,
+            done.length > recent.length ? h('button.btn.sm.ghost.block.mt', {
+              type: 'button',
+              onclick: () => { doneLimit += 20; scheduleDraw(); },
+            }, `Show more (${done.length - recent.length} left)`) : null,
             h('button.btn.sm.ghost.danger.mt', {
               onclick: async () => {
-                if (!(await confirm(`Delete all ${done.length} completed tasks?`, { okLabel: 'Delete all' }))) return;
-                await deleteMany(ctx.db, done.map((t) => t.id));
-                toast('Completed tasks deleted');
+                try {
+                  if (!(await confirm(`Delete all ${done.length} completed tasks?`, { okLabel: 'Delete all' }))) return;
+                  await deleteMany(ctx.db, done.map((t) => t.id));
+                  toast('Completed tasks deleted');
+                } catch (e) { console.error(e); toast('Could not delete completed tasks'); }
               },
             }, icon('trash', 16), 'Clear completed'),
           ));
@@ -476,18 +513,37 @@ export default {
       listHolder.append(frag);
     };
 
+    // Coalesce bursts (e.g. repeating task completion fires two puts) into one redraw per animation frame.
+    const scheduleDraw = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) draw().catch((e) => console.error('tasks draw', e));
+      });
+    };
+
     await draw();
-    const offTasks = ctx.db.onChange(STORE, () => draw().catch(console.error));
-    const offGoals = ctx.db.onChange('goals', () => draw().catch(console.error));
+    const offTasks = ctx.db.onChange(STORE, scheduleDraw);
+    const offGoals = ctx.db.onChange('goals', scheduleDraw);
 
     if (ctx.params?.add === '1') {
       const preset = {};
-      if (ctx.params.date && /^\d{4}-\d{2}-\d{2}$/.test(ctx.params.date)) preset.date = ctx.params.date;
+      if (isDateKey(ctx.params.date)) preset.date = ctx.params.date;
       if (ctx.params.goal) preset.goalId = String(ctx.params.goal);
-      setTimeout(() => openSheet(ctx, null, preset).catch(console.error), 50);
+      addTimer = setTimeout(() => {
+        addTimer = null;
+        if (!disposed && container.isConnected) openSheet(ctx, null, preset).catch((e) => { console.error(e); toast('Could not open task form'); });
+      }, 50);
     }
 
-    return () => { offTasks(); offGoals(); };
+    return () => {
+      disposed = true;
+      drawGen++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (addTimer) { clearTimeout(addTimer); addTimer = null; }
+      offTasks();
+      offGoals();
+    };
   },
 
   quickActions: [
@@ -496,29 +552,41 @@ export default {
 
   async todayCard(ctx) {
     const today = dates.today();
-    const [all, goalList] = await Promise.all([loadTasks(ctx.db), loadGoals(ctx.db)]);
-    const goals = goalMap(goalList);
-    const due = all.filter((t) => t.date && t.date <= today);
-    const open = due.filter((t) => !t.done).sort(sortOpen);
-    const doneToday = all.filter((t) => t.done && t.doneAt && dates.key(new Date(t.doneAt)) === today);
-    const total = open.length + doneToday.length;
-    const frac = total ? doneToday.length / total : 0;
+    const todayStart = dates.parse(today).getTime();
+    const todayEnd = todayStart + 86400000;
+    const raw = await ctx.db.all(STORE);
+    const open = [];
+    let doneTodayCount = 0;
+    for (const r of raw) {
+      if (!r) continue;
+      if (r.done) {
+        if (typeof r.doneAt === 'number' && r.doneAt >= todayStart && r.doneAt < todayEnd) doneTodayCount++;
+      } else if (isDateKey(r.date) && r.date <= today) {
+        open.push(norm(r));
+      }
+    }
+    open.sort(sortOpen);
+    const total = open.length + doneTodayCount;
+    const frac = total ? doneTodayCount / total : 0;
     const head = h('div.card-title', h('h3', 'Tasks'), h('button.link', { style: { padding: '10px 0 10px 12px', minHeight: '44px' }, onclick: () => ctx.nav('plan/tasks') }, 'See all'));
     if (!total) {
       return card(head, h('div.row',
         ring(0, { size: 48, label: '0' }),
         h('div.grow', h('div', 'No tasks due today'),
-          h('button.btn.ghost.sm', { style: { paddingLeft: 0 }, onclick: () => openSheet(ctx, null).catch(console.error) }, icon('plus', 16), 'Add a task'))));
+          h('button.btn.ghost.sm', { style: { paddingLeft: 0 }, onclick: () => openSheet(ctx, null).catch((e) => { console.error(e); toast('Could not open task form'); }) }, icon('plus', 16), 'Add a task'))));
     }
+    const shown = open.slice(0, 5);
+    // Only load the goals store if one of the displayed tasks actually links to a goal.
+    const goals = shown.some((t) => t.goalId) ? goalMap(await loadGoals(ctx.db)) : {};
     const overdueN = open.filter((t) => t.date < today).length;
     const summary = open.length
       ? `${open.length} to do${overdueN ? ` · ${overdueN} overdue` : ''}`
       : 'All done for today';
     const body = [head, h('div.row.mb',
-      ring(frac, { size: 52, color: frac >= 1 ? 'var(--good)' : 'var(--accent)', label: `${doneToday.length}/${total}` }),
+      ring(frac, { size: 52, color: frac >= 1 ? 'var(--good)' : 'var(--accent)', label: `${doneTodayCount}/${total}` }),
       h('div.grow', h('div', { class: open.length ? '' : 'good' }, summary), h('div.small.muted', `${fmt.num(frac * 100, 0)}% complete`)))];
     if (open.length) {
-      body.push(h('div.list', open.slice(0, 5).map((t) => taskRow(ctx, t, goals, { showDate: t.date !== today }))));
+      body.push(h('div.list', shown.map((t) => taskRow(ctx, t, goals, { showDate: t.date !== today }))));
       if (open.length > 5) body.push(h('button.btn.ghost.sm.block.mt', { onclick: () => ctx.nav('plan/tasks') }, `+${open.length - 5} more`));
     }
     return card(...body);
@@ -584,7 +652,7 @@ export default {
     }
 
     if (since) {
-      const sinceCreated = all.filter((t) => t.createdAt && dates.key(new Date(t.createdAt)) >= since).length;
+      const sinceCreated = all.filter((t) => Number.isFinite(t.createdAt) && dates.key(new Date(t.createdAt)) >= since).length;
       const sinceDone = done.filter((t) => t.doneAt && dates.key(new Date(t.doneAt)) >= since).length;
       lines.push(`\nSince ${since}: ${sinceCreated} created, ${sinceDone} completed`);
     }
@@ -697,11 +765,8 @@ export default {
         const t = await findTask(ctx, args.id);
         const wantDone = !(args.undo === true || String(args.undo).toLowerCase() === 'true');
         if (t.done === wantDone) return `Task "${t.title}" (id ${t.id}) is already ${wantDone ? 'done' : 'open'}; nothing changed.`;
-        const before = new Set((await ctx.db.all(STORE)).map((r) => String(r.id)));
-        await toggleDone(ctx, t);
+        const nxt = await toggleDone(ctx, t);
         if (wantDone && t.repeat !== 'none') {
-          const created = (await loadTasks(ctx.db)).filter((r) => !before.has(String(r.id)));
-          const nxt = created[0];
           return `Completed "${t.title}" (id ${t.id}).${nxt ? ` Next ${t.repeat} occurrence created: id ${nxt.id} due ${nxt.date}.` : ''}`;
         }
         return wantDone

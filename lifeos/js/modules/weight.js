@@ -43,9 +43,15 @@ function timeLabel(t) {
 function whenLabel(e) { const t = timeLabel(e.time); return t ? `${dates.label(e.date)} · ${t}` : dates.label(e.date); }
 
 // ---------- data ----------
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function isDateKey(s) {
+  if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
+  const d = dates.parse(s);
+  return !Number.isNaN(d.getTime()) && dates.key(d) === s;
+}
 /** Make an old/partial record safe to use, or null if unusable. */
 function normalize(r) {
-  if (!r || typeof r !== 'object' || typeof r.date !== 'string') return null;
+  if (!r || typeof r !== 'object' || !isDateKey(r.date)) return null;
   const kg = Number(r.kg ?? r.weight);
   if (!Number.isFinite(kg) || kg <= 0) return null;
   const bf = r.bodyFat === null || r.bodyFat === undefined || r.bodyFat === '' ? null : Number(r.bodyFat);
@@ -132,7 +138,17 @@ async function openEntry(ctx, original = null) {
     if (existing.length) original = existing[0];
   }
   let lastKg = original?.kg ?? null;
-  if (lastKg == null) { const all = await loadAll(ctx); lastKg = all.length ? all[all.length - 1].kg : null; }
+  if (lastKg == null) {
+    const today = dates.today();
+    const recent = (await ctx.db.range(STORE, dates.addDays(today, -30), today)).map(normalize).filter(Boolean);
+    if (recent.length) {
+      recent.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      lastKg = recent[recent.length - 1].kg;
+    } else {
+      const all = await loadAll(ctx);
+      lastKg = all.length ? all[all.length - 1].kg : null;
+    }
+  }
   const f = form([
     { name: 'date', label: 'Date', type: 'date', required: true, max: dates.today(), value: original?.date || dates.today() },
     { name: 'time', label: 'Time', type: 'time', value: stampNow ? nowHM() : (normalize(original)?.time || '') },
@@ -148,7 +164,7 @@ async function openEntry(ctx, original = null) {
     const base = Number.isFinite(cur) ? cur : (lastKg != null ? toDisplay(lastKg, unit) : 0);
     wIn.value = round1(Math.max(0, base + d)).toFixed(1);
     wIn.classList.remove('invalid');
-    if (navigator.vibrate) navigator.vibrate(5);
+    try { if (navigator.vibrate) navigator.vibrate(5); } catch {}
   };
   const stepBtn = (label, d) => h('button.btn', {
     type: 'button', 'aria-label': `${d < 0 ? 'Decrease' : 'Increase'} weight by 0.1`,
@@ -160,7 +176,7 @@ async function openEntry(ctx, original = null) {
   Object.assign(wIn.style, { flex: '1', minWidth: '0', textAlign: 'center', fontSize: '22px', fontWeight: '700' });
   stepRow.append(stepBtn('−0.1', -0.1), wIn, stepBtn('+0.1', 0.1));
   // The field is prefilled with the last weight: select it on focus so typing replaces it instead of appending digits.
-  wIn.addEventListener('focus', () => setTimeout(() => { try { wIn.select(); } catch { /* not all input types support select() */ } }, 0));
+  wIn.addEventListener('focus', () => setTimeout(() => { if (wIn.isConnected) try { wIn.select(); } catch { /* not all input types support select() */ } }, 0));
 
   // Date and time side by side: the time is already filled in, so it costs no extra tap.
   const dIn = f.fields.date.input, tIn = f.fields.time.input;
@@ -169,30 +185,38 @@ async function openEntry(ctx, original = null) {
 
   // Moving the date onto a day that already has an entry: prefill its body fat / note so saving does not wipe them.
   dIn.addEventListener('change', async () => {
-    const d = dIn.value;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || d === original?.date) return;
-    const ex = (await ctx.db.where(STORE, 'date', d)).map(normalize).filter(Boolean)[0];
-    if (!ex || dIn.value !== d) return;
-    const bfIn = f.fields.bodyFat.input, nIn = f.fields.note.input;
-    if (String(bfIn.value).trim() === '' && ex.bodyFat != null) bfIn.value = ex.bodyFat;
-    if (String(nIn.value).trim() === '' && ex.note) nIn.value = ex.note;
-    toast(`${dates.label(d)} already has a weigh-in — saving will update it`);
+    try {
+      const d = dIn.value;
+      if (!isDateKey(d) || d === original?.date) return;
+      const ex = (await ctx.db.where(STORE, 'date', d)).map(normalize).filter(Boolean)[0];
+      if (!ex || dIn.value !== d || !dIn.isConnected) return;
+      const bfIn = f.fields.bodyFat.input, nIn = f.fields.note.input;
+      if (String(bfIn.value).trim() === '' && ex.bodyFat != null) bfIn.value = ex.bodyFat;
+      if (String(nIn.value).trim() === '' && ex.note) nIn.value = ex.note;
+      toast(`${dates.label(d)} already has a weigh-in — saving will update it`);
+    } catch (e) { console.error(e); }
   });
 
+  let saving = false;
   const save = async () => {
+    if (saving) return false;
     const err = f.validate(); if (err) { toast(err); return false; }
     const v = f.values();
     const kg = toKg(Number(v.weight), unit);
     if (!Number.isFinite(kg) || kg <= 0 || kg > 700) { wIn.classList.add('invalid'); toast('Enter a valid weight'); return false; }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(v.date || '')) { toast('Pick a date'); return false; }
+    if (!isDateKey(v.date)) { toast('Pick a date'); return false; }
     if (v.date > dates.today()) { dIn.classList.add('invalid'); toast("You can't log a future weigh-in"); return false; }
     dIn.classList.remove('invalid');
     const bf = v.bodyFat == null ? null : Number(v.bodyFat);
     const time = isHM(String(v.time || '').slice(0, 5)) ? String(v.time).slice(0, 5) : '';
     const data = { date: v.date, time, kg: round2(kg), bodyFat: Number.isFinite(bf) && bf > 0 ? round1(bf) : null, note: String(v.note || '').trim() };
-    const { merged } = await saveEntry(ctx, data, original);
-    toast(merged ? `Updated ${dates.label(data.date)} · ${fmtW(data.kg, unit)}` : original ? 'Entry updated' : `Logged ${fmtW(data.kg, unit)}`);
-    return true;
+    saving = true;
+    try {
+      const { merged } = await saveEntry(ctx, data, original);
+      toast(merged ? `Updated ${dates.label(data.date)} · ${fmtW(data.kg, unit)}` : original ? 'Entry updated' : `Logged ${fmtW(data.kg, unit)}`);
+      return true;
+    } catch (e) { console.error(e); toast('Could not save weight'); return false; }
+    finally { saving = false; }
   };
 
   const actions = [];
@@ -200,11 +224,16 @@ async function openEntry(ctx, original = null) {
     actions.push({
       label: 'Delete', danger: true,
       onClick: async () => {
-        const ok = await confirm(`Delete the weigh-in from ${dates.label(original.date)}?`);
-        if (!ok) return false;
-        await ctx.db.delete(STORE, original.id);
-        toast('Entry deleted', { action: 'Undo', onAction: () => ctx.db.put(STORE, original) });
-        return true;
+        try {
+          const ok = await confirm(`Delete the weigh-in from ${dates.label(original.date)}?`);
+          if (!ok) return false;
+          await ctx.db.delete(STORE, original.id);
+          toast('Entry deleted', {
+            action: 'Undo',
+            onAction: () => ctx.db.put(STORE, original).catch((e) => { console.error(e); toast('Could not undo'); }),
+          });
+          return true;
+        } catch (e) { console.error(e); toast('Could not delete entry'); return false; }
       },
     });
   }
@@ -231,18 +260,20 @@ async function setGoal(ctx, onDone) {
 
 // ---------- chart ----------
 /** Main smooth line = 7-day average when ≥7 points in range (raw days as faint dots), otherwise the raw series.
- *  `entries` is the FULL ascending list; `since` (date key or null) cuts the drawn window. The average is computed over
- *  all entries first and filtered afterwards, so the line is the same for a given date in every range. */
-function trendChart(entries, since, goalKg, unit) {
+ *  `entries` is the FULL ascending list; `ma` is its precomputed movingAvg; `since` (date key or null) cuts the drawn window. */
+function trendChart(entries, ma, since, goalKg, unit) {
   const H = 180;
   const toD = (kg) => round1(toDisplay(kg, unit));
   const inRange = (list) => (since ? list.filter((p) => p.date >= since) : list);
-  const raw = inRange(entries).map((e) => ({ x: e.date, y: toD(e.kg) }));
+  const raw = inRange(entries).map((e) => ({ x: e.date, y: toD(e.kg) })).filter((p) => Number.isFinite(p.y));
+  if (!raw.length) return h('div.chart-empty', 'No weigh-ins in this range');
   const useAvg = raw.length >= 7;
-  const series = useAvg ? inRange(movingAvg(entries)).map((m) => ({ x: m.date, y: toD(m.avg) })) : raw;
-  const goal = goalKg != null ? toD(goalKg) : undefined;
-  const ys = raw.map((p) => p.y).concat(series.map((p) => p.y)); if (goal != null) ys.push(goal);
-  const yMin = Math.min(...ys), yMax = Math.max(...ys);
+  const series = useAvg ? inRange(ma || movingAvg(entries)).map((m) => ({ x: m.date, y: toD(m.avg) })).filter((p) => Number.isFinite(p.y)) : raw;
+  const goal = goalKg != null && Number.isFinite(goalKg) ? toD(goalKg) : undefined;
+  let yMin = Infinity, yMax = -Infinity;
+  for (const p of raw) { if (p.y < yMin) yMin = p.y; if (p.y > yMax) yMax = p.y; }
+  for (const p of series) { if (p.y < yMin) yMin = p.y; if (p.y > yMax) yMax = p.y; }
+  if (goal != null) { if (goal < yMin) yMin = goal; if (goal > yMax) yMax = goal; }
   const chart = lineChart(series, { height: H, goal, yMin, yMax, showDots: useAvg ? false : raw.length <= 60 });
   const dotsDrawn = useAvg && overlayRawPoints(chart, raw, yMin, yMax, H);
   return h('div', chart, h('div.small.muted', { style: { textAlign: 'center', marginTop: '4px' } },
@@ -252,25 +283,33 @@ function trendChart(entries, since, goalKg, unit) {
 /** Draw raw daily points onto a lineChart svg using the same scale maths as ui.lineChart. Returns true when drawn. */
 function overlayRawPoints(chart, raw, yMin0, yMax0, H) {
   try {
-    const svg = chart.querySelector('svg'); if (!svg || raw.length > 400) return false;
+    const svg = chart.querySelector('svg'); if (!svg || !raw.length || raw.length > 400) return false;
     const W = 320, padL = 36, padR = 10, padT = 10, padB = 24;
     const xs = raw.map((p) => dates.parse(p.x).getTime());
-    let xMin = Math.min(...xs), xMax = Math.max(...xs); if (xMin === xMax) { xMin -= 1; xMax += 1; }
+    let xMin = Infinity, xMax = -Infinity;
+    for (const x of xs) { if (Number.isFinite(x)) { if (x < xMin) xMin = x; if (x > xMax) xMax = x; } }
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax)) return false;
+    if (xMin === xMax) { xMin -= 86400000; xMax += 86400000; }
     const span = (yMax0 - yMin0) || 1, yMin = yMin0 - span * 0.1, yMax = yMax0 + span * 0.1;
+    const yDen = (yMax - yMin) || 1;
     const sx = (x) => padL + ((x - xMin) / (xMax - xMin)) * (W - padL - padR);
-    const sy = (y) => padT + (1 - (y - yMin) / (yMax - yMin)) * (H - padT - padB);
+    const sy = (y) => padT + (1 - (y - yMin) / yDen) * (H - padT - padB);
     const r = raw.length > 120 ? 1.6 : 2.2;
-    svg.insertAdjacentHTML('beforeend', raw.map((p, i) => `<circle cx="${sx(xs[i]).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="${r}" fill="var(--text-2)" opacity="0.55"/>`).join(''));
+    const circles = [];
+    for (let i = 0; i < raw.length; i++) {
+      const cx = sx(xs[i]), cy = sy(raw[i].y);
+      if (Number.isFinite(cx) && Number.isFinite(cy)) circles.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="var(--text-2)" opacity="0.55"/>`);
+    }
+    svg.insertAdjacentHTML('beforeend', circles.join(''));
     return true;
   } catch (e) { console.warn('weight: raw overlay failed', e); return false; }
 }
 
 // ---------- AI actions: private helpers ----------
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** Validate an optional 'YYYY-MM-DD' action arg (default today); weigh-ins can't be in the future. */
 function actionDate(d) {
   if (d === undefined || d === null || d === '') return dates.today();
-  if (typeof d !== 'string' || !DATE_RE.test(d)) throw new Error(`date must be YYYY-MM-DD, got "${d}"`);
+  if (!isDateKey(d)) throw new Error(`date must be a valid YYYY-MM-DD date, got "${d}"`);
   if (d > dates.today()) throw new Error(`Can't log a future weigh-in (${d} is after today ${dates.today()})`);
   return d;
 }
@@ -316,20 +355,26 @@ export default {
   async render(container, ctx) {
     let range = ctx.settings.get('weight:range', '3M');
     if (!RANGES.some((r) => r.value === range)) range = '3M';
-    let showAll = false;
+    const PAGE = 30;
+    let listLimit = PAGE;
+    let disposed = false, drawGen = 0, rafId = 0;
     const body = h('div');
-    container.append(body, fab(() => openEntry(ctx), 'Log weight'));
+    const safeOpen = (entry = null) => openEntry(ctx, entry).catch((e) => { console.error(e); toast('Could not open weight form'); });
+    const safeGoal = () => setGoal(ctx, scheduleDraw).catch((e) => { console.error(e); toast('Could not open goal form'); });
+    container.append(body, fab(() => safeOpen(null), 'Log weight'));
 
     const draw = async () => {
+      const gen = ++drawGen;
       const entries = await loadAll(ctx);
+      if (disposed || gen !== drawGen || !container.isConnected) return;
       const unit = unitOf(ctx), goal = goalOf(ctx), height = heightOf(ctx);
       clear(body);
 
       if (!entries.length) {
         body.append(card(
           empty('No weigh-ins yet', 'Weigh yourself each morning after the bathroom, before breakfast — same scale, same clothes. Your trend line appears after 7 entries.', 'scale'),
-          h('button.btn.primary.block', { onclick: () => openEntry(ctx) }, icon('plus'), 'Log your first weight'),
-          h('button.btn.block.ghost', { style: { marginTop: '8px' }, onclick: () => setGoal(ctx, draw) }, icon('goal'), goal != null ? `Goal ${fmtW(goal, unit)}` : 'Set a goal weight')));
+          h('button.btn.primary.block', { onclick: () => safeOpen(null) }, icon('plus'), 'Log your first weight'),
+          h('button.btn.block.ghost', { style: { marginTop: '8px' }, onclick: safeGoal }, icon('goal'), goal != null ? `Goal ${fmtW(goal, unit)}` : 'Set a goal weight')));
         return;
       }
 
@@ -341,7 +386,7 @@ export default {
       // --- current weight ---
       body.append(card(
         h('div.card-title', h('h3', 'Current'),
-          h('button.link', { style: LINK_STYLE, onclick: () => setGoal(ctx, draw) }, goal != null ? `Goal ${fmtW(goal, unit)}` : 'Set goal')),
+          h('button.link', { style: LINK_STYLE, onclick: safeGoal }, goal != null ? `Goal ${fmtW(goal, unit)}` : 'Set goal')),
         h('div.big-number', numW(latest.kg, unit), h('small', unit)),
         h('div.small.muted', { style: { marginTop: '6px' } },
           whenLabel(latest), avg7.n >= 2 ? ` · 7-day avg ${fmtW(avg7.avg, unit)}` : ''),
@@ -353,11 +398,11 @@ export default {
       const rangeDef = RANGES.find((r) => r.value === range);
       const since = rangeDef.days ? dates.addDays(dates.today(), -rangeDef.days) : null;
       const inRange = since ? entries.filter((e) => e.date >= since) : entries;
-      const seg = segmented(RANGES.map((r) => ({ value: r.value, label: r.label })), range, (v) => { range = v; ctx.settings.set('weight:range', v); draw(); });
+      const seg = segmented(RANGES.map((r) => ({ value: r.value, label: r.label })), range, (v) => { range = v; ctx.settings.set('weight:range', v); scheduleDraw(); });
       body.append(card(
         h('div.card-title', h('h3', 'Trend'), h('span.small.muted', inRange.length ? `${inRange.length} weigh-in${inRange.length === 1 ? '' : 's'}` : '')),
         h('div.mb', seg),
-        inRange.length ? trendChart(entries, since, goal, unit) : h('div.chart-empty', 'No weigh-ins in this range')));
+        inRange.length ? trendChart(entries, ma, since, goal, unit) : h('div.chart-empty', 'No weigh-ins in this range')));
 
       // --- stats ---
       const first = entries[0];
@@ -365,7 +410,7 @@ export default {
       const toGo = goal != null ? goal - latest.kg : null;
       const goalStat = stat('Goal', goal != null ? numW(goal, unit) : '—',
         goal == null ? 'tap to set' : Math.abs(round1(toDisplay(toGo, unit))) < 0.05 ? 'reached!' : `${fmtDelta(toGo, unit, false)} to go`);
-      goalStat.classList.add('tappable'); goalStat.onclick = () => setGoal(ctx, draw);
+      goalStat.classList.add('tappable'); goalStat.onclick = safeGoal;
       const stats = [
         stat('Start', numW(first.kg, unit), dates.label(first.date)),
         stat('Lowest', numW(lowest.kg, unit), dates.label(lowest.date)),
@@ -377,7 +422,7 @@ export default {
       // --- entries, newest first ---
       body.append(h('div.section-title', `Entries · ${entries.length}`));
       const desc = entries.slice().reverse();
-      const shown = showAll ? desc : desc.slice(0, 30);
+      const shown = desc.slice(0, listLimit);
       const list = h('div.list');
       shown.forEach((e, i) => {
         const prev = entries[entries.length - 2 - i];
@@ -389,36 +434,63 @@ export default {
           title: fmtW(e.kg, unit),
           sub: sub.join(' · '),
           right: delta == null ? h('span.small.muted', 'first') : h('span.small', { class: towardGoal(delta, e.kg, goal) || 'muted' }, fmtDelta(delta, unit, false)),
-          onClick: () => openEntry(ctx, e),
+          onClick: () => safeOpen(e),
         }));
       });
       body.append(card(list,
-        desc.length > shown.length ? h('button.btn.block.ghost', { onclick: () => { showAll = true; draw(); } }, `Show all ${desc.length}`) : null));
+        desc.length > shown.length ? h('button.btn.block.ghost', { onclick: () => { listLimit += PAGE; scheduleDraw(); } }, `Show more (${desc.length - shown.length} left)`) : null));
+    };
+
+    const scheduleDraw = () => {
+      if (disposed || rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!disposed) draw().catch((e) => console.error('weight draw', e));
+      });
     };
 
     await draw();
-    const off = ctx.db.onChange(STORE, draw);
-    const onSettings = (e) => { const k = e.detail?.key || ''; if (k === 'units' || (k.startsWith('weight:') && k !== 'weight:range')) draw(); };
+    const off = ctx.db.onChange(STORE, scheduleDraw);
+    const onSettings = (e) => { const k = e.detail?.key || ''; if (k === 'units' || (k.startsWith('weight:') && k !== 'weight:range')) scheduleDraw(); };
     window.addEventListener('settings:change', onSettings);
-    if (ctx.params?.add === '1') openEntry(ctx);
-    return () => { off(); window.removeEventListener('settings:change', onSettings); };
+    if (ctx.params?.add === '1') safeOpen(null);
+    return () => {
+      disposed = true;
+      drawGen++;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      off();
+      window.removeEventListener('settings:change', onSettings);
+    };
   },
 
   quickActions: [{ label: 'Log weight', icon: 'scale', run: (ctx) => openEntry(ctx) }],
 
   async todayCard(ctx) {
-    const entries = await loadAll(ctx);
+    const today = dates.today();
+    const winStart = dates.addDays(today, -30);
+    // Avoid scanning all weight history on every Today redraw: read the last 30 days first.
+    const [recentRaw, total] = await Promise.all([ctx.db.range(STORE, winStart, today), ctx.db.count(STORE)]);
+    let entries;
+    if (!total) entries = [];
+    else {
+      const recent = recentRaw.map(normalize).filter(Boolean).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      const latestRecent = recent[recent.length - 1];
+      // Need a full read only if no recent weigh-ins exist, or if 7d change (with 3d tolerance) reaches past winStart.
+      const needAll = !latestRecent || (recent.length < total && dates.addDays(latestRecent.date, -10) < winStart);
+      entries = needAll ? await loadAll(ctx) : recent;
+    }
     const unit = unitOf(ctx), goal = goalOf(ctx);
     const open = () => ctx.nav('body/weight');
+    const safeLog = () => openEntry(ctx).catch((e) => { console.error(e); toast('Could not open weight form'); });
     const title = (link) => h('div.card-title', h('h3', 'Weight'), h('button.link', { style: LINK_STYLE, onclick: (e) => { e.stopPropagation(); open(); } }, link));
     if (!entries.length) {
       return card(title('Open'),
         h('p.small.muted', 'Weigh in each morning to see your trend.'),
-        h('button.btn.primary.block', { onclick: () => openEntry(ctx) }, icon('scale'), "Log today's weight"));
+        h('button.btn.primary.block', { onclick: safeLog }, icon('scale'), "Log today's weight"));
     }
     const latest = entries[entries.length - 1];
     const d7 = changeSince(entries, latest, 7);
-    if (latest.date === dates.today()) {
+    if (latest.date === today) {
       const dir = towardGoal(d7, latest.kg, goal);
       return card({ class: 'tappable', onclick: open },
         title('Details'),
@@ -431,7 +503,7 @@ export default {
     }
     return card(title('Details'),
       h('p.small.muted', `Last ${fmtW(latest.kg, unit)} · ${dates.ago(latest.date)}${d7 != null ? ` · ${fmtDelta(d7, unit, false)} that week` : ''}`),
-      h('button.btn.primary.block', { onclick: () => openEntry(ctx) }, icon('scale'), "Log today's weight"));
+      h('button.btn.primary.block', { onclick: safeLog }, icon('scale'), "Log today's weight"));
   },
 
   async exportForAI(ctx, { since, days } = {}) {

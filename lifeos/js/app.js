@@ -94,7 +94,7 @@ const app = {
     const tabMods = MODULES.filter((m) => m.tab === tab);
     if (!tabMods.length) { this.route.tab = 'today'; return renderToday(view); }
     let mod = tabMods.find((m) => m.id === this.route.module) || tabMods.find((m) => m.id === settings.get('lastModule:' + tab)) || tabMods[0];
-    settings.set('lastModule:' + tab, mod.id);
+    if (settings.get('lastModule:' + tab) !== mod.id) settings.set('lastModule:' + tab, mod.id);
     if (tabMods.length > 1) {
       view.append(h('div.segmented.mb', tabMods.map((m) => h('button.seg', { class: m === mod ? 'active' : '', onclick: () => this.go(`${tab}/${m.id}`) }, m.title))));
     }
@@ -165,18 +165,27 @@ async function renderToday(view) {
   // Module summary cards
   const summaries = h('div.stack');
   view.append(summaries);
+  const offs = [];
   for (const m of MODULES) {
     if (!m.todayCard) continue;
     const holder = h('div');
     summaries.append(holder);
+    // Several quick writes (ticking off habits) used to start overlapping draws that each cleared the holder before
+    // their await and appended after it, leaving duplicate cards. Now changes within a frame are merged into one draw,
+    // and only the newest draw may replace the card (the old one stays until then, so nothing flickers).
+    let seq = 0, queued = false;
     const draw = async () => {
-      clear(holder);
-      try { const c = await m.todayCard(app.ctx()); if (c) holder.append(c); } catch (e) { console.error('todayCard', m.id, e); }
+      const my = ++seq;
+      let c = null;
+      try { c = await m.todayCard(app.ctx()); } catch (e) { console.error('todayCard', m.id, e); }
+      if (my !== seq || !holder.isConnected) return;
+      holder.replaceChildren(...(c ? [c] : []));
     };
+    const schedule = () => { if (queued) return; queued = true; requestAnimationFrame(() => { queued = false; if (holder.isConnected) draw(); }); };
     draw();
-    const off = app.db.onChange(null, (store) => { if (m.stores && store in m.stores) draw(); });
-    const prev = app._cleanup; app._cleanup = () => { prev?.(); off(); };
+    if (m.stores) offs.push(app.db.onChange(null, (store) => { if (store in m.stores) schedule(); }));
   }
+  app._cleanup = () => { for (const off of offs) off(); };
 
   // Module grid
   view.append(h('div.section-title', 'Everything'));
@@ -229,21 +238,27 @@ async function renderSettings(view) {
     h('p.small.muted.mt', `Version ${window.LIFEOS_VERSION || 'dev'}`)));
 }
 
+let exporting = false;
 async function exportBackup() {
-  toast('Preparing backup…');
-  const data = await app.db.exportAll();
-  data.settings = {};
-  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('lifeos:') && !k.includes('apiKey')) data.settings[k] = localStorage.getItem(k); }
-  const json = JSON.stringify(data);
-  const name = `lifeos-backup-${dates.today()}.json`;
-  if (navigator.canShare) {
-    // build the File once: backups with photos are large and each File copies the whole payload
-    const file = new File([json], name, { type: 'application/json' });
-    if (navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'LifeOS backup' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  if (exporting) return; // a second tap would build a second copy of every photo in memory
+  exporting = true;
+  try {
+    toast('Preparing backup…', { ms: 60000 });
+    const prefs = {};
+    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('lifeos:') && !k.includes('apiKey')) prefs[k] = localStorage.getItem(k); }
+    // Built as a Blob record by record (db.exportBlob), never as one giant string: backups with photos are large.
+    const blob = await app.db.exportBlob({ settings: prefs });
+    const name = `lifeos-backup-${dates.today()}.json`;
+    toast(`Backup ready (${(blob.size / 1048576).toFixed(1)} MB)`);
+    if (navigator.canShare) {
+      const file = new File([blob], name, { type: 'application/json' }); // wraps the Blob, no copy
+      if (navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: 'LifeOS backup' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+      }
     }
-  }
-  ui.downloadText(name, json, 'application/json');
+    ui.downloadBlob(name, blob);
+  } catch (e) { console.error(e); toast('Backup failed: ' + (e?.message || e)); }
+  finally { exporting = false; }
 }
 async function importBackup() {
   const file = await ui.pickFile({ accept: 'application/json,.json' });
@@ -262,12 +277,13 @@ async function importBackup() {
   } catch (e) { console.error(e); toast('Import failed: ' + e.message); }
 }
 async function exportAIReport() {
-  const text = await buildLifeReport(app.ctx(), { days: 90 });
-  await ui.shareText('My life report', text);
+  try { await ui.shareText('My life report', await buildLifeReport(app.ctx(), { days: 90 })); }
+  catch (e) { console.error(e); toast('Could not build the report: ' + (e?.message || e)); }
 }
 async function wipe() {
   if (!(await confirm('Erase every entry, photo and setting on this device? Export a backup first.', { okLabel: 'Erase everything' }))) return;
-  for (const s of Object.keys(app.db.schema)) await app.db.clear(s);
+  try { for (const s of Object.keys(app.db.schema)) await app.db.clear(s); }
+  catch (e) { console.error(e); toast('Erase failed: ' + (e?.message || e)); return; }
   Object.keys(localStorage).filter((k) => k.startsWith('lifeos:')).forEach((k) => localStorage.removeItem(k));
   applyTheme(); // theme setting is gone; back to 'auto' without waiting for a reload
   toast('All data erased'); app.go('today');
@@ -389,6 +405,22 @@ async function repairApp() {
   } catch (e) { console.warn('repair', e); }
   location.replace(location.pathname + '?r=' + Date.now() + '#/today');
 }
+
+// ---------- runtime safety net ----------
+// An error thrown in a click handler or a forgotten promise used to fail silently and leave a half-drawn screen.
+// Log it, tell the user once (not a toast storm), and keep the app usable. Errors from browser extensions and
+// cross-origin scripts arrive without detail ("Script error.") and are ignored.
+let lastErrorToast = 0;
+function reportRuntimeError(err) {
+  const msg = String(err?.message || err || '');
+  if (!msg || msg === 'Script error.' || err?.name === 'AbortError' || /ResizeObserver loop/.test(msg)) return;
+  console.error('Unhandled', err);
+  if (!app._started || Date.now() - lastErrorToast < 4000) return;
+  lastErrorToast = Date.now();
+  toast('Something went wrong: ' + msg.slice(0, 120), { action: 'Reload screen', onAction: () => app.render() });
+}
+window.addEventListener('error', (e) => reportRuntimeError(e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => reportRuntimeError(e.reason));
 
 window.lifeos = app;
 app._startupHelp = showStartupHelp; // reachable from devtools for checking the screen

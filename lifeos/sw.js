@@ -1,5 +1,5 @@
 // Service worker: cache the app shell so LifeOS opens offline. Bump VERSION when files change.
-const VERSION = 'lifeos-v1.7.1';
+const VERSION = 'lifeos-v1.7.2';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/db.js', './js/ui.js', './js/report.js', './js/modules/index.js',
@@ -22,9 +22,15 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || url.origin !== location.origin) return; // never touch API calls
   // stale-while-revalidate for same-origin shell files. The revalidation asks the server (cache: 'no-cache' =
   // conditional request) instead of trusting the HTTP cache, so a fresh deploy reaches the next load, not 10 minutes later.
-  e.respondWith(caches.match(e.request).then((cached) => {
-    const network = e.request.mode === 'navigate' ? fetch(e.request) : fetch(e.request.url, { cache: 'no-cache', credentials: 'same-origin' });
-    const fetched = network.then((res) => { if (res.ok) caches.open(VERSION).then((c) => c.put(e.request, res.clone())); return res; }).catch(() => cached);
-    return cached || fetched;
-  }));
+  // The response is cloned before it is returned (cloning after the page started reading it throws), and the cache
+  // write is kept alive with waitUntil so the worker is not stopped halfway through it.
+  const cachedP = caches.match(e.request, { ignoreSearch: e.request.mode === 'navigate' });
+  const network = e.request.mode === 'navigate' ? fetch(e.request) : fetch(e.request.url, { cache: 'no-cache', credentials: 'same-origin' });
+  const saved = network.then((res) => {
+    if (!res.ok || res.type !== 'basic') return;
+    const copy = res.clone();
+    return caches.open(VERSION).then((c) => c.put(e.request, copy));
+  }).catch(() => {});
+  e.waitUntil(saved);
+  e.respondWith(cachedP.then((cached) => cached || network.catch(() => cached || caches.match('./index.html'))));
 });
